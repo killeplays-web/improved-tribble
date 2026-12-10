@@ -44,7 +44,7 @@ struct VersionData {
 
 enum class Kind : D {
     start, reset, discover, cacheWrite, vtableWrite, refWrite, bipedWrite,
-    sampleCache, sampleNode, sampleBiped, sampleSlot, rawWrite, stopped
+    sampleCache, sampleNode, sampleBiped, sampleSlot, rawWrite, stopped, geometryWrite, sampleGeometry
 };
 const char* kindName(Kind k) {
     switch (k) {
@@ -55,6 +55,8 @@ const char* kindName(Kind k) {
     case Kind::vtableWrite: return "NODE_VTABLE_WRITE";
     case Kind::refWrite: return "NODE_REFCOUNT_WRITE";
     case Kind::bipedWrite: return "BIPED_WRITE";
+    case Kind::geometryWrite: return "WEAPON_PART_WRITE";
+    case Kind::sampleGeometry: return "SAMPLE_WEAPON_PART";
     case Kind::sampleCache: return "SAMPLE_CACHE";
     case Kind::sampleNode: return "SAMPLE_NODE";
     case Kind::sampleBiped: return "SAMPLE_BIPED";
@@ -83,12 +85,13 @@ struct Thread {
 };
 struct State {
     bool enabled{};
-    U revision{1}, actor{}, cache{}, node{}, cacheValue{}, nodeVt{}, refs{}, biped{};
+    U revision{1}, actor{}, cache{}, node{}, cacheValue{}, nodeVt{}, refs{}, biped{}, partField{}, partValue{};
 };
 struct Event {
     Kind kind{};
     D tid{}, nframes{}, ok{};
     U tick{}, epoch{}, actor{}, cache{}, node{}, address{}, before{unknown}, after{unknown}, rip{};
+    U cacheValue{}, nodeVt{}, refs{}, biped{}, partField{}, partValue{};
     U regs[8]{};
     U frames[maxFrames]{};
 };
@@ -97,7 +100,7 @@ U imageBase{};
 D actorID = 0x4800D157;
 D weaponID = 0x0302C8B0;
 D pollMs = 250, verifyMs = 3000, maxEvents = 50000;
-bool watchRefs = true;
+bool watchRefs = true, watchPart = true;
 FILE* output{};
 PVOID veh{};
 HANDLE worker{};
@@ -172,6 +175,12 @@ Event makeEvent(Kind k, U address, U before, U after, bool ok, const State& s) {
     e.actor = s.actor;
     e.cache = s.cache;
     e.node = s.node;
+    e.cacheValue = s.cacheValue;
+    e.nodeVt = s.nodeVt;
+    e.refs = s.refs;
+    e.biped = s.biped;
+    e.partField = s.partField;
+    e.partValue = s.partValue;
     e.address = address;
     e.before = before;
     e.after = after;
@@ -198,7 +207,7 @@ bool dequeue(Event& e) {
 Plan desired(const State& s) {
     Plan p{};
     if (!s.enabled || limitHit.load(std::memory_order_relaxed)) return p;
-    if (pointer(s.actor) && pointer(s.cache)) p.add(0, s.actor + 0x428, 9);
+    if (pointer(s.actor) && pointer(s.cache)) p.add(0, watchPart && pointer(s.partField) ? s.partField : s.actor + 0x428, 9);
     else if (imageBase) p.add(0, imageBase + lookupRead, 0);
     if (pointer(s.cache)) p.add(1, s.cache, 9);
     if (pointer(s.node)) {
@@ -271,6 +280,39 @@ bool matchingWeapon(U p) {
     return pointer(p) && get<unsigned char>(p + 0x1A) == 0x2B &&
         (!weaponID || get<D>(p + 0x14) == weaponID);
 }
+bool findPart(U actor, U& field, U& value) {
+    U biped{};
+    if (!matchingActor(actor) || !read(actor+0x428,biped) || !pointer(biped)) return false;
+    U candidate{}, model{}, form{}, part{};
+    for (unsigned i=0;i<44;++i) {
+        U entry=biped+0x10+U(i)*0x58;
+        U f{}, p{};
+        if (!read(entry,f) || !read(entry+0x30,p)) return false;
+        if (matchingWeapon(f)) {
+            if (candidate) return false;
+            candidate=entry+0x30; model=p; form=f; part=entry;
+        }
+    }
+    if (!candidate || get<U>(actor+0x428)!=biped || get<U>(part)!=form ||
+        get<U>(candidate)!=model || !matchingActor(actor)) return false;
+    field=candidate;
+    value=model;
+    return true;
+}
+void refreshPart(State& st) {
+    U f{}, v{};
+    if (!watchPart || !findPart(st.actor,f,v)) {
+        if (st.partField) enqueue(makeEvent(Kind::sampleGeometry,st.partField,st.partValue,unknown,false,st));
+        st.partField=st.partValue=0;
+        return;
+    }
+    if (st.partField!=f || st.partValue!=v) {
+        U prev=st.partField==f ? st.partValue : unknown;
+        st.partField=f;
+        st.partValue=v;
+        enqueue(makeEvent(Kind::sampleGeometry,f,prev,v,true,st));
+    }
+}
 LONG CALLBACK exception(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord ||
         ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
@@ -296,7 +338,7 @@ LONG CALLBACK exception(EXCEPTION_POINTERS* ep) {
                 matchingWeapon(get<U>(c.Rsp + 0x20)) && pointer(c.Rax)) {
                 if (state.actor != c.Rsi) {
                     state.actor = c.Rsi;
-                    state.node = state.nodeVt = state.refs = 0;
+                    state.node = state.nodeVt = state.refs = state.partField = state.partValue = 0;
                     state.biped = get<U>(state.actor + 0x428);
                 }
                 U a = c.Rax + 0x30;
@@ -304,6 +346,7 @@ LONG CALLBACK exception(EXCEPTION_POINTERS* ep) {
                 if (read(a, v)) {
                     U prev = state.cacheValue;
                     setCache(state, a, v);
+                    refreshPart(state);
                     events[n++] = makeEvent(Kind::discover, a, prev, v, true, state);
                 }
             }
@@ -317,6 +360,9 @@ LONG CALLBACK exception(EXCEPTION_POINTERS* ep) {
                 if (i == 0 && a == state.actor + 0x428) {
                     kind = Kind::bipedWrite; prev = state.biped;
                     if (ok) state.biped = v;
+                } else if (i == 0 && a == state.partField) {
+                    kind = Kind::geometryWrite; prev = state.partValue;
+                    if (ok) state.partValue = v;
                 } else if (i == 1 && a == state.cache) {
                     kind = Kind::cacheWrite; prev = state.cacheValue;
                     if (ok) setCache(state, a, v);
@@ -341,6 +387,7 @@ LONG CALLBACK exception(EXCEPTION_POINTERS* ep) {
     } else {
         ++dropped;
         State empty{};
+        empty.cache=oldPlan.a[1]; empty.node=oldPlan.a[2];
         for (unsigned i = 0; i < 4; ++i) {
             if (!(ours & (U{1} << i)) || (i == 0 && execution)) continue;
             bool ok{};
@@ -391,7 +438,7 @@ void sample() {
     if (state.enabled && state.actor && !limitHit.load(std::memory_order_relaxed)) {
         if (!matchingActor(state.actor)) {
             enqueue(makeEvent(Kind::sampleSlot, state.cache, state.cache, 0, false, state));
-            state.actor = state.cache = state.cacheValue = state.node = state.nodeVt = state.refs = state.biped = 0;
+            state.actor = state.cache = state.cacheValue = state.node = state.nodeVt = state.refs = state.biped = state.partField = state.partValue = 0;
         } else {
             U a{}, v{}, b{};
             Scan result = scan(state.actor, a, v);
@@ -411,6 +458,7 @@ void sample() {
                 enqueue(makeEvent(Kind::sampleBiped, state.actor+0x428, state.biped, b, true, state));
                 state.biped = b;
             }
+            refreshPart(state);
             if (state.node) {
                 U vt{};
                 D ref{};
@@ -437,6 +485,7 @@ bool configure(Thread& t, const Plan& next, U revision, bool verify, Coverage& c
     DWORD previous = SuspendThread(t.handle);
     if (previous == DWORD(-1)) { ++cov.failed; return false; }
     if (previous != 0) { ResumeThread(t.handle); ++cov.pending; return false; }
+    if (t.revision.load(std::memory_order_acquire)>revision) { ResumeThread(t.handle); ++cov.armed; return true; }
     alignas(16) CONTEXT c{};
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     bool success = false, foreign = false;
@@ -536,10 +585,13 @@ void writeEvent(const Event& e) {
     addressText(e.rip, where, sizeof(where));
     if (e.kind == Kind::vtableWrite || (e.kind == Kind::sampleNode && e.address == e.node))
         typeText(e.after, cls, sizeof(cls));
+    else if (e.nodeVt) typeText(e.nodeVt,cls,sizeof(cls));
     std::fprintf(output,
         "%llu epoch=%llu tid=%lu %s actor=%016llX slot=%016llX node=%016llX address=%016llX before=%016llX after=%016llX read=%lu ip=%s type=%s\n",
         e.tick, e.epoch, static_cast<unsigned long>(e.tid), kindName(e.kind), e.actor, e.cache,
         e.node, e.address, e.before, e.after, static_cast<unsigned long>(e.ok), where, cls);
+    std::fprintf(output,"  snapshot cacheValue=%016llX nodeVtable=%016llX refs=%llu biped=%016llX partField=%016llX partValue=%016llX%s\n", e.cacheValue,e.nodeVt,e.refs,e.biped,e.partField,e.partValue,
+        e.kind==Kind::refWrite && e.ok && e.after==0 && e.node && e.cacheValue==e.node ? " ZERO_COUNT_CACHE_MATCH" : "");
     if (e.rip) {
         std::fprintf(output,"  registers rax=%016llX rbx=%016llX rcx=%016llX rdx=%016llX rsi=%016llX rdi=%016llX r8=%016llX r9=%016llX\n",
             e.regs[0],e.regs[1],e.regs[2],e.regs[3],e.regs[4],e.regs[5],e.regs[6],e.regs[7]);
@@ -623,7 +675,7 @@ bool validSite() {
 
 extern "C" {
 __declspec(dllexport) extern const VersionData F4SEPlugin_Version = {
-    1, 1, "WeaponNodeTrace", "", 0, 0, {runtime}, 0, 0, 0, {}
+    1, 2, "WeaponNodeTrace", "", 0, 0, {runtime}, 0, 0, 0, {}
 };
 __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     if (!f4se || f4se->isEditor || f4se->runtimeVersion != runtime) return false;
@@ -634,6 +686,7 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     verifyMs=std::clamp(config("VerifyMs",verifyMs),1000u,10000u);
     maxEvents=std::clamp(config("MaxEvents",maxEvents),1000u,200000u);
     watchRefs=config("WatchReferenceCounts",1)!=0;
+    watchPart=config("WatchWeaponPart",1)!=0;
     if (!actorID || !imageBase) return false;
     if (fopen_s(&output,"Data\\F4SE\\Plugins\\WeaponNodeTrace.log","a") || !output) return false;
     SYSTEMTIME st{};
