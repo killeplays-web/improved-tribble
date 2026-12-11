@@ -1,9 +1,12 @@
 #include <windows.h>
 #include <intrin.h>
 #include <MinHook.h>
+#include <safetyhook.hpp>
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <initializer_list>
+#include <utility>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -40,7 +43,7 @@ SRWLOCK lock=SRWLOCK_INIT;
 std::atomic<bool> active{false}, installed{false};
 std::atomic<U> epoch{1}, calls{}, dropped{};
 D pollMs=200,maxEvents=50000,weaponFilter=0;
-bool pollEnabled=true;
+bool pollEnabled=true, traceAllocator=true, traceWrites=true;
 std::array<D,16> actorIDs{0x4800D157,0x0600CC9C,0x0600CC9D,0x0600CC9E,0x0600CC9F,0x0600CCA0,0x0600CCA1};
 unsigned actorCount=7;
 U written{};
@@ -158,6 +161,237 @@ Snapshot observe(U a,D id,D slot) {
 }
 struct Record { bool used{}; U epoch{}; Snapshot last{}; U returned{unknown}; };
 std::array<Record,capacity> records{};
+enum class WatchedKind : unsigned { node, data, parent };
+struct Watched {
+    U address{},data{},node{},actor{},ep{},lastSeen{},generation{};
+    D id{},slot{};
+    WatchedKind kind{};
+};
+constexpr unsigned historySize=192;
+std::array<Watched,historySize> history{};
+constexpr unsigned filterSize=512;
+std::array<std::atomic<U>,filterSize> watchedFilter{};
+U sequence{},generation{},lifeEvents{},historyEvictions{};
+std::atomic<U> lifeDrops{};
+unsigned hashIndex(U a) {
+    a=(a>>3)^(a>>29);a*=0x9E3779B97F4A7C15ULL;
+    return unsigned(a>>(64-9));
+}
+bool mightWatch(U a) {
+    if(!a) return false;
+    unsigned idx=hashIndex(a);
+    for(unsigned i=0;i<filterSize;++i) {
+        U v=watchedFilter[(idx+i)&(filterSize-1)].load(std::memory_order_acquire);
+        if(v==a) return true;
+        if(!v) return false;
+    }
+    return false;
+}
+bool insertWatch(U a) {
+    unsigned idx=hashIndex(a);
+    for(unsigned i=0;i<filterSize;++i) {
+        auto& cell=watchedFilter[(idx+i)&(filterSize-1)];
+        U v=cell.load(std::memory_order_relaxed);
+        if(v==a) return true;
+        if(!v) {cell.store(a,std::memory_order_release);return true;}
+    }
+    return false;
+}
+void rebuildWatchFilter() {
+    for(auto& cell:watchedFilter) cell.store(0,std::memory_order_release);
+    for(auto& w:history) if(w.address) insertWatch(w.address);
+}
+void trackOne(const Snapshot& s,U address,WatchedKind kind,U ep) {
+    if(!ptr(address)) return;
+    Watched* best=&history[0];
+    for(auto& w:history) {
+        if(w.address==address && w.ep==ep && w.id==s.id && w.slot==s.slot && w.kind==kind && w.data==s.data && w.node==s.node.address) {
+            w.lastSeen=++sequence;return;
+        }
+        if(w.lastSeen<best->lastSeen) best=&w;
+    }
+    if(best->address) ++historyEvictions;
+    *best={address,s.data,s.node.address,s.actor,ep,++sequence,++generation,s.id,s.slot,kind};
+    if(!insertWatch(address) || (historyEvictions && historyEvictions%64==0)) rebuildWatchFilter();
+}
+void remember(const Snapshot& s,U ep) {
+    if(s.status!=Status::found) return;
+    trackOne(s,s.data,WatchedKind::data,ep);
+    trackOne(s,s.node.address,WatchedKind::node,ep);
+    if(s.node.readable && imageAddress(s.node.vt)) {
+        U p=s.node.address;
+        for(unsigned i=0;i<6;++i) {
+            U parent=get<U>(p+0x28);
+            if(!ptr(parent) || parent==p || parent==s.node.address || !imageAddress(get<U>(parent))) break;
+            trackOne(s,parent,WatchedKind::parent,ep);p=parent;
+        }
+    }
+}
+const char* kindText(WatchedKind k) {
+    switch(k) {case WatchedKind::node:return "node";case WatchedKind::data:return "data";default:return "ancestor";}
+}
+void stackLines(U caller,const CONTEXT* seed) {
+    char where[320]{};
+    location(caller,where,sizeof(where));std::fprintf(output,"  caller=%s\n",where);
+    if(!seed) {
+        void* frames[24]{};
+        auto n=CaptureStackBackTrace(2,24,frames,nullptr);
+        for(USHORT i=0;i<n;++i) {
+            location(reinterpret_cast<U>(frames[i]),where,sizeof(where));
+            std::fprintf(output,"  stack[%u]=%s\n",unsigned(i),where);
+        }
+        return;
+    }
+    CONTEXT c=*seed;
+    for(unsigned i=0;i<20 && ptr(c.Rip,1) && ptr(c.Rsp);++i) {
+        location(c.Rip,where,sizeof(where));std::fprintf(output,"  engine_stack[%u]=%s\n",i,where);
+        DWORD64 base{};auto* f=RtlLookupFunctionEntry(c.Rip,&base,nullptr);U old=c.Rsp;
+        if(f) {
+            PVOID h{};DWORD64 frame{};
+            __try { RtlVirtualUnwind(UNW_FLAG_NHANDLER,base,c.Rip,f,&c,&h,&frame,nullptr); }
+            __except(EXCEPTION_EXECUTE_HANDLER) {break;}
+        } else { c.Rip=get<U>(c.Rsp);c.Rsp+=8; }
+        if(c.Rsp<=old || c.Rsp-old>0x100000) break;
+    }
+}
+void lifecycle(const char* event,U object,U caller,U operation,U value=unknown,U aux=unknown,const CONTEXT* seed=nullptr) {
+    if(!active.load(std::memory_order_relaxed) || !mightWatch(object)) return;
+    if(!TryAcquireSRWLockExclusive(&lock)) {++lifeDrops;return;}
+    U ep=epoch.load();bool emitted=false;
+    if(active.load() && output && written<maxEvents) {
+        for(auto& w:history) {
+            if(w.ep!=ep || w.address!=object || written>=maxEvents) continue;
+            U cache=unknown;const bool cacheOk=ptr(w.data) && read(w.data+0x30,cache);
+            const bool dataType=cacheOk && get<U>(w.data)==imageBase+0x256AEE0;
+            char where[320]{};location(operation,where,sizeof(where));
+            std::fprintf(output,"tick=%llu epoch=%llu tid=%lu event=%s attribution=direct-operation actor=%08lX slot=%lu watched=%s object=%016llX data=%016llX node=%016llX association=%llu operation=%s value=%016llX aux=%016llX cacheNow=%016llX cacheTypeValid=%u cacheMatches=%u\n",
+                GetTickCount64(),ep,static_cast<unsigned long>(GetCurrentThreadId()),event,
+                static_cast<unsigned long>(w.id),static_cast<unsigned long>(w.slot),kindText(w.kind),
+                object,w.data,w.node,w.generation,where,value,aux,cache,unsigned(dataType),unsigned(dataType&&w.node&&cache==w.node));
+            if(std::strcmp(event,"ALLOCATION_REUSE")==0) w.generation=++generation;
+            ++written;++lifeEvents;emitted=true;
+        }
+        if(emitted) {stackLines(caller,seed);std::fflush(output);}
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+using DeleteThis=void(*)(void*);
+using ScalarDtor=void*(*)(void*,D);
+using OneArg=void(*)(void*);
+using Reset3D=void(*)(void*,bool,D,bool,D);
+using HeapFree=void(*)(void*,void*,bool);
+using HeapAlloc=void*(*)(void*,size_t,D,bool);
+DeleteThis oldDelete{};
+ScalarDtor oldNodeDtor{},oldDataDtor{};
+OneArg oldDataBody{},oldParentClear{},oldSizedFree{};
+Reset3D oldReset3D{};
+HeapFree oldHeapFree{};
+HeapAlloc oldHeapAlloc{};
+U heapFreeTarget{},heapAllocTarget{};
+void deleteHook(void* p) {
+    U a=reinterpret_cast<U>(p);
+    if(active.load(std::memory_order_relaxed) && mightWatch(a))
+        lifecycle("DELETE_THIS",a,reinterpret_cast<U>(_ReturnAddress()),imageBase+0x16BABF0,get<D>(a+8,D(-1)));
+    oldDelete(p);
+}
+void* nodeDtorHook(void* p,D flags) {
+    U a=reinterpret_cast<U>(p),caller=reinterpret_cast<U>(_ReturnAddress());
+    bool watch=active.load(std::memory_order_relaxed)&&mightWatch(a);
+    if(watch) lifecycle("NODE_DTOR_ENTER",a,caller,imageBase+0x16BFE50,flags);
+    auto* ret=oldNodeDtor(p,flags);
+    if(watch) lifecycle("NODE_DTOR_RETURN",a,caller,imageBase+0x16BFE50,flags);
+    return ret;
+}
+void* dataDtorHook(void* p,D flags) {
+    U a=reinterpret_cast<U>(p),caller=reinterpret_cast<U>(_ReturnAddress());
+    bool watch=active.load(std::memory_order_relaxed)&&mightWatch(a);
+    if(watch) lifecycle("EQUIPPED_DATA_DTOR_ENTER",a,caller,imageBase+0xD4A460,flags);
+    auto* ret=oldDataDtor(p,flags);
+    if(watch) lifecycle("EQUIPPED_DATA_DTOR_RETURN",a,caller,imageBase+0xD4A460,flags);
+    return ret;
+}
+void dataBodyHook(void* p) {
+    U a=reinterpret_cast<U>(p);
+    if(active.load(std::memory_order_relaxed)&&mightWatch(a))
+        lifecycle("EQUIPPED_DATA_DESTROY_BODY",a,reinterpret_cast<U>(_ReturnAddress()),imageBase+0xD30040,get<U>(a+0x30,unknown));
+    oldDataBody(p);
+}
+void parentClearHook(void* p) {
+    U a=reinterpret_cast<U>(p);
+    if(active.load(std::memory_order_relaxed)&&mightWatch(a))
+        lifecycle("PARENT_CLEAR_PATH",a,reinterpret_cast<U>(_ReturnAddress()),imageBase+0x16C91E0,get<U>(a+0x28,unknown),0);
+    oldParentClear(p);
+}
+void sizedFreeHook(void* p) {
+    U a=reinterpret_cast<U>(p);
+    if(active.load(std::memory_order_relaxed)&&mightWatch(a))
+        lifecycle("ENGINE_DELETE_REQUEST",a,reinterpret_cast<U>(_ReturnAddress()),imageBase+0x1E03A0);
+    oldSizedFree(p);
+}
+void freeHook(void* self,void* p,bool aligned) {
+    U a=reinterpret_cast<U>(p),caller=reinterpret_cast<U>(_ReturnAddress());
+    bool watch=active.load(std::memory_order_relaxed)&&mightWatch(a);
+    if(watch) lifecycle("DEALLOCATE_ENTER",a,caller,heapFreeTarget,aligned);
+    oldHeapFree(self,p,aligned);
+    if(watch) lifecycle("DEALLOCATE_RETURN",a,caller,heapFreeTarget,aligned);
+}
+void* allocHook(void* self,size_t size,D alignment,bool required) {
+    U caller=reinterpret_cast<U>(_ReturnAddress());
+    void* p=oldHeapAlloc(self,size,alignment,required);
+    U a=reinterpret_cast<U>(p);
+    if(active.load(std::memory_order_relaxed)&&mightWatch(a))
+        lifecycle("ALLOCATION_REUSE",a,caller,heapAllocTarget,size,alignment);
+    return p;
+}
+void reset3DHook(void* self,bool reload,D add,bool queue,D exclude) {
+    U a=reinterpret_cast<U>(self);
+    D id=active.load(std::memory_order_relaxed)?get<D>(a+0x14):0;
+    if(selected(id) && actorMatches(a,id)) {
+        U caller=reinterpret_cast<U>(_ReturnAddress());
+        if(TryAcquireSRWLockExclusive(&lock)) {
+            if(output && active.load() && written<maxEvents) {
+                std::fprintf(output,"tick=%llu epoch=%llu tid=%lu event=ACTOR_RESET3D_REQUEST actor=%08lX actorPtr=%016llX reload=%u flags=%08lX queue=%u exclude=%08lX\n",GetTickCount64(),epoch.load(),static_cast<unsigned long>(GetCurrentThreadId()),static_cast<unsigned long>(id),a,unsigned(reload),static_cast<unsigned long>(add),unsigned(queue),static_cast<unsigned long>(exclude));
+                stackLines(caller,nullptr);++written;++lifeEvents;std::fflush(output);
+            }
+            ReleaseSRWLockExclusive(&lock);
+        } else ++lifeDrops;
+    }
+    oldReset3D(self,reload,add,queue,exclude);
+}
+CONTEXT engineContext(const SafetyHookContext& c,U site) {
+    CONTEXT x{};x.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER;
+    x.Rip=site;x.Rsp=c.rsp;x.Rbp=c.rbp;x.Rax=c.rax;x.Rbx=c.rbx;x.Rcx=c.rcx;x.Rdx=c.rdx;
+    x.Rsi=c.rsi;x.Rdi=c.rdi;x.R8=c.r8;x.R9=c.r9;x.R10=c.r10;x.R11=c.r11;x.R12=c.r12;x.R13=c.r13;x.R14=c.r14;x.R15=c.r15;
+    x.EFlags=static_cast<D>(c.rflags);return x;
+}
+void cacheWritePath(SafetyHookContext& c,U site,U offset,bool lookup) {
+    if(!active.load(std::memory_order_relaxed)) return;
+    U data=get<U>(c.rsp+offset);
+    if(!ptr(data) || get<U>(data)!=imageBase+0x256AEE0) return;
+    if(lookup) {
+        U a=c.rsi;D id=get<D>(a+0x14);
+        if(selected(id) && actorMatches(a,id) && TryAcquireSRWLockExclusive(&lock)) {
+            if(active.load()) {
+                Snapshot snap{};snap.status=Status::found;snap.id=id;snap.actor=a;
+                snap.slot=get<D>(c.rsp+0x38,D(-1));snap.data=data;snap.cache=data+0x30;
+                snap.weapon=get<D>(get<U>(c.rsp+0x20)+0x14);
+                snap.node=nodeAt(get<U>(data+0x30));
+                trackOne(snap,data,WatchedKind::data,epoch.load());
+                if(ptr(c.rdi)) {
+                    snap.node=nodeAt(c.rdi);remember(snap,epoch.load());
+                }
+            }
+            ReleaseSRWLockExclusive(&lock);
+        }
+    }
+    if(!mightWatch(data)) return;
+    CONTEXT x=engineContext(c,imageBase+site);
+    lifecycle(lookup?"CACHE_ASSIGN_PATH":"CACHE_CLEAR_PATH",data,0,imageBase+site+5,c.rdi,get<U>(data+0x30,unknown),&x);
+}
+void midAssign(SafetyHookContext& c) { cacheWritePath(c,0xC82C13,0x40,true); }
+void midClear(SafetyHookContext& c) { cacheWritePath(c,0xC60FE7,0x48,false); }
+SafetyHookMid* assignHook{},*clearHook{};
+
 const char* statusName(Status s) {
     switch(s) {case Status::found:return "found";case Status::absent:return "absent";default:return "unavailable";}
 }
@@ -212,6 +446,7 @@ void submit(const Snapshot& s,const char* phase,U ret,U caller,U ep,bool create)
     if(!r) {++dropped;ReleaseSRWLockExclusive(&lock);return;}
     bool first=r->last.id==0;
     if(!first && !create && r->last.actor!=s.actor) {ReleaseSRWLockExclusive(&lock);return;}
+    if(s.status==Status::found && (first || !(r->last==s))) remember(s,ep);
     if(first || !(r->last==s) || (ret!=unknown && ret!=r->returned)) {
         const char* event=first?"DISCOVER":(!(r->last==s)?transition(r->last,s):"LOOKUP_RETURN_CHANGE");
         logEvent(event,phase,s,ret,caller,ep);
@@ -287,11 +522,100 @@ DWORD WINAPI worker(void*) {
         }
         U now=GetTickCount64();
         if(now-lastReport>=5000 && TryAcquireSRWLockExclusive(&lock)) {
-            std::fprintf(output,"HEARTBEAT tick=%llu epoch=%llu target_calls=%llu dropped=%llu events=%llu capped=%u\n",
-                now,epoch.load(),calls.load(),dropped.load(),written,unsigned(written>=maxEvents));
+            std::fprintf(output,"HEARTBEAT tick=%llu epoch=%llu target_calls=%llu dropped=%llu lifecycle_drops=%llu lifecycle_events=%llu history_evictions=%llu events=%llu capped=%u\n",
+                now,epoch.load(),calls.load(),dropped.load(),lifeDrops.load(),lifeEvents,historyEvictions,written,unsigned(written>=maxEvents));
             std::fflush(output);lastReport=now;ReleaseSRWLockExclusive(&lock);
         }
     }
+}
+bool equalBytes(U address,std::initializer_list<unsigned char> expected) {
+    if(expected.size()>32) return false;
+    std::array<unsigned char,32> buf{};
+    SIZE_T got{};
+    return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<LPCVOID>(address),buf.data(),expected.size(),&got) &&
+        got==expected.size() && std::equal(expected.begin(),expected.end(),buf.begin());
+}
+bool executable(U address) {
+    MEMORY_BASIC_INFORMATION m{};
+    if(!ptr(address,1) || !VirtualQuery(reinterpret_cast<LPCVOID>(address),&m,sizeof(m)) || m.State!=MEM_COMMIT || (m.Protect&PAGE_GUARD)) return false;
+    auto p=m.Protect&0xff;
+    return p==PAGE_EXECUTE || p==PAGE_EXECUTE_READ || p==PAGE_EXECUTE_READWRITE || p==PAGE_EXECUTE_WRITECOPY;
+}
+template<class F> bool attach(const char* name,U address,F detour,F& orig) {
+    char where[320]{};location(address,where,sizeof(where));
+    if(!executable(address)) {std::fprintf(output,"HOOK_SKIP %s address=%s reason=not-executable\n",name,where);return false;}
+    auto result=MH_CreateHook(reinterpret_cast<void*>(address),reinterpret_cast<void*>(detour),reinterpret_cast<void**>(&orig));
+    if(result==MH_OK) {
+        result=MH_EnableHook(reinterpret_cast<void*>(address));
+        if(result!=MH_OK) MH_RemoveHook(reinterpret_cast<void*>(address));
+    }
+    std::fprintf(output,"HOOK %s address=%s result=%d\n",name,where,int(result));std::fflush(output);
+    return result==MH_OK;
+}
+template<class F> void checked(const char* name,U rva,std::initializer_list<unsigned char> bytes,F hookFn,F& orig) {
+    U a=imageBase+rva;
+    if(!equalBytes(a,bytes)) {printSite(name,a);std::fprintf(output,"HOOK_SKIP %s reason=unexpected-bytes\n",name);return;}
+    attach(name,a,hookFn,orig);
+}
+U jumpTarget(U a) {
+    std::array<unsigned char,16> b{};if(!read(a,b)) return 0;
+    std::int32_t rel{};
+    if(b[0]==0xE9) {std::memcpy(&rel,b.data()+1,4);return a+5+rel;}
+    if(b[0]==0xFF && b[1]==0x25) {std::memcpy(&rel,b.data()+2,4);return get<U>(a+6+rel);}
+    if(b[0]==0x48 && b[1]==0xB8 && b[10]==0xFF && b[11]==0xE0) {U t{};std::memcpy(&t,b.data()+2,8);return t;}
+    return 0;
+}
+U allocatorTarget(const char* name,U rva,std::initializer_list<unsigned char> signature) {
+    U a=imageBase+rva;printSite(name,a);
+    if(equalBytes(a,signature)) return a;
+    U target=a;
+    HMODULE addictol=GetModuleHandleW(L"Addictol.dll");
+    for(unsigned i=0;i<4;++i) {
+        U next=jumpTarget(target);
+        if(!next || next==target || !executable(next)) break;
+        target=next;
+        MEMORY_BASIC_INFORMATION m{};
+        if(addictol && VirtualQuery(reinterpret_cast<LPCVOID>(target),&m,sizeof(m)) && m.Type==MEM_IMAGE &&
+            m.AllocationBase==addictol && !jumpTarget(target)) {
+            char where[320]{};location(target,where,sizeof(where));
+            std::fprintf(output,"ALLOCATOR_REDIRECT %s target=%s source=engine-tail-jump\n",name,where);return target;
+        }
+    }
+    std::fprintf(output,"HOOK_SKIP %s reason=unknown-detour\n",name);return 0;
+}
+void installMid(const char* name,U rva,std::initializer_list<unsigned char> bytes,SafetyHookMid*& storage,safetyhook::MidHookFn fn) {
+    U a=imageBase+rva;
+    if(!equalBytes(a,bytes)) {printSite(name,a);std::fprintf(output,"HOOK_SKIP %s reason=unexpected-bytes\n",name);return;}
+    auto h=SafetyHookMid::create(reinterpret_cast<void*>(a),fn,SafetyHookMid::StartDisabled);
+    if(!h) {std::fprintf(output,"HOOK_SKIP %s reason=mid-create-failed\n",name);return;}
+    if(h->original_bytes().size()!=5) {std::fprintf(output,"HOOK_SKIP %s reason=unsafe-overwrite-length actual=%zu\n",name,h->original_bytes().size());return;}
+    storage=new SafetyHookMid(std::move(*h));
+    if(!storage->enable()) {delete storage;storage=nullptr;std::fprintf(output,"HOOK_SKIP %s reason=mid-enable-failed\n",name);return;}
+    std::fprintf(output,"HOOK %s rva=%llX writer=%llX result=0\n",name,rva,rva+5);std::fflush(output);
+}
+void installLifecycle() {
+    checked("NiRefObject_DeleteThis",0x16BABF0,{0x48,0x85,0xC9,0x74,0x0B,0x48,0x8B,0x01,0xBA,1,0,0,0,0x48,0xFF,0x20,0xC3},&deleteHook,oldDelete);
+    if(get<U>(imageBase+0x26849B8)==imageBase+0x16BFE50)
+        checked("NiNode_scalar_dtor",0x16BFE50,{0x48,0x89,0x5C,0x24,8,0x48,0x89,0x6C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57},&nodeDtorHook,oldNodeDtor);
+    else std::fputs("HOOK_SKIP NiNode_scalar_dtor reason=vtable-mismatch\n",output);
+    if(get<U>(imageBase+0x256AEE0)==imageBase+0xD4A460)
+        checked("EquippedWeaponData_scalar_dtor",0xD4A460,{0x48,0x89,0x5C,0x24,8,0x57,0x48,0x83,0xEC,0x20,0x8B,0xDA,0x48,0x8B,0xF9,0xE8,0xCC,0x5B,0xFE,0xFF},&dataDtorHook,oldDataDtor);
+    else std::fputs("HOOK_SKIP EquippedWeaponData_scalar_dtor reason=vtable-mismatch\n",output);
+    checked("EquippedWeaponData_destructor_body",0xD30040,{0x40,0x53,0x57,0x48,0x83,0xEC,0x28,0x48,0x8B,0x79,0x20,0x48,0x8D,0x05,0x8E,0xAE,0x83},&dataBodyHook,oldDataBody);
+    checked("NiAVObject_clear_parent",0x16C91E0,{0x48,0xC7,0x41,0x28,0,0,0,0,0xC3},&parentClearHook,oldParentClear);
+    checked("Actor_Reset3D",0xC742F0,{0x48,0x89,0x5C,0x24,8,0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57},&reset3DHook,oldReset3D);
+    checked("engine_delete_wrapper",0x1E03A0,{0x40,0x53,0x48,0x83,0xEC,0x30,0x48,0xC7,0x44,0x24,0x20,0xFE,0xFF,0xFF,0xFF,0x48,0x8B,0xD9},&sizedFreeHook,oldSizedFree);
+    if(traceAllocator) {
+        heapFreeTarget=allocatorTarget("MemoryManager_Deallocate",0x1658240,{0x48,0x85,0xD2,0x0F,0x84,0x0A,1,0,0,0x48,0x89,0x5C,0x24,8,0x48,0x89});
+        heapAllocTarget=allocatorTarget("MemoryManager_Allocate",0x1657DE0,{0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57});
+        if(heapFreeTarget) attach("deallocate",heapFreeTarget,&freeHook,oldHeapFree);
+        if(heapAllocTarget && heapAllocTarget!=heapFreeTarget) attach("allocate",heapAllocTarget,&allocHook,oldHeapAlloc);
+    }
+    if(traceWrites) {
+        installMid("fire_node_cache_assign",0xC82C13,{0x48,0x8B,0x44,0x24,0x40,0x48,0x89,0x78,0x30},assignHook,&midAssign);
+        installMid("fire_node_cache_clear",0xC60FE7,{0x48,0x8B,0x44,0x24,0x48,0x48,0x89,0x78,0x30},clearHook,&midClear);
+    }
+    std::fflush(output);
 }
 void install() {
     if(installed.load()) return;
@@ -311,8 +635,9 @@ void install() {
         MH_RemoveHook(reinterpret_cast<void*>(entry));
         std::fprintf(output,"DISABLED MH_EnableHook=%d\n",int(s));std::fflush(output);return;
     }
+    installLifecycle();
     installed.store(true);
-    std::fprintf(output,"INSTALLED GetFireNode entry=%llX read=%llX mode=reader-only hardware_breakpoints=0\n",entry-imageBase,lookupRead);
+    std::fprintf(output,"INSTALLED GetFireNode entry=%llX read=%llX mode=lifecycle hardware_breakpoints=0\n",entry-imageBase,lookupRead);
     std::fflush(output);
     HANDLE h=CreateThread(nullptr,0,worker,nullptr,0,nullptr);
     if(h) CloseHandle(h);
@@ -321,7 +646,7 @@ void install() {
 void reset(bool enabled,D reason) {
     active.store(false);
     AcquireSRWLockExclusive(&lock);
-    records={};++epoch;
+    records={};history={};rebuildWatchFilter();++epoch;
     std::fprintf(output,"SESSION_STATE epoch=%llu message=%lu active=%u\n",epoch.load(),static_cast<unsigned long>(reason),unsigned(enabled&&installed.load()));
     std::fflush(output);
     active.store(enabled&&installed.load());
@@ -360,7 +685,7 @@ void loadTargets() {
 }
 
 extern "C" {
-__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,3,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
+__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,4,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
 __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     if(!f4se || f4se->isEditor || f4se->runtimeVersion!=runtime || !f4se->query || !f4se->handle) return false;
     imageBase=reinterpret_cast<U>(GetModuleHandleW(nullptr));
@@ -369,12 +694,14 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     pollMs=std::clamp(config("PollMs",pollMs),100u,2000u);
     maxEvents=std::clamp(config("MaxEvents",maxEvents),1000u,200000u);
     pollEnabled=config("EnablePolling",1)!=0;
+    traceAllocator=config("TraceAllocator",1)!=0;
+    traceWrites=config("TraceCacheWrites",1)!=0;
     if(!imageBase || fopen_s(&output,"Data\\F4SE\\Plugins\\WeaponNodeTrace.log","a") || !output) return false;
     SYSTEMTIME t{};GetLocalTime(&t);
-    std::fprintf(output,"\nSESSION v3 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
+    std::fprintf(output,"\nSESSION v4 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
         unsigned(t.wYear),unsigned(t.wMonth),unsigned(t.wDay),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),
         static_cast<unsigned long>(runtime),imageBase,pollMs,static_cast<unsigned long>(weaponFilter));
-    std::fputs("OBSERVATION ONLY: reader stacks are not writer stacks; samples can race and miss transitions. No debug registers or exception handler. Hook installation uses MinHook once.\nTARGETS",output);
+    std::fputs("LIFECYCLE: samples are not writer attribution; CACHE_*_PATH captures impending native stores, DELETE/DEALLOCATE events capture operation callers; historical addresses may be reused. No debug registers or exception handler.\nTARGETS",output);
     for(unsigned i=0;i<actorCount;++i) std::fprintf(output," %08lX",static_cast<unsigned long>(actorIDs[i]));
     std::fputc('\n',output);std::fflush(output);
     auto* m=static_cast<Messaging*>(f4se->query(1));
@@ -385,6 +712,27 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
 }
 }
 #ifdef TRACE_SELFTEST
+namespace {
+U testMidValue{},testMidRdx{};
+void testMidCallback(SafetyHookContext& ctx) {
+    testMidValue=get<U>(ctx.rsp+8,unknown);
+    testMidRdx=ctx.rdx;
+}
+bool testMidHook() {
+    constexpr unsigned char code[]{0x48,0x89,0x4C,0x24,0x08,0x48,0x8B,0x44,0x24,0x08,0x48,0x03,0xC2,0xC3};
+    void* p=VirtualAlloc(nullptr,4096,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
+    if(!p) return false;
+    std::memcpy(p,code,sizeof(code));FlushInstructionCache(GetCurrentProcess(),p,sizeof(code));
+    using TestFn=U(*)(U,U);auto f=reinterpret_cast<TestFn>(p);
+    bool pass=f(3,4)==7;
+    {
+        auto h=SafetyHookMid::create(reinterpret_cast<U>(p)+5,&testMidCallback,SafetyHookMid::StartDisabled);
+        if(!h || h->original_bytes().size()!=5 || !h->enable()) pass=false;
+        else if(f(0x1234,0x55)!=0x1289 || testMidValue!=0x1234 || testMidRdx!=0x55) pass=false;
+    }
+    pass=pass && f(9,11)==20;VirtualFree(p,0,MEM_RELEASE);return pass;
+}
+}
 int main() {
     alignas(8) std::array<unsigned char,32> bytes{};
     U v=0x6FFF0000010A;D refs=7;
@@ -404,6 +752,15 @@ int main() {
     auto* r=findRecord(a,1,true);if(!r) return 7;
     r->last=a;
     if(findRecord(a,1,false)!=r || findRecord(a,2,false)) return 8;
+    a.data=reinterpret_cast<U>(bytes.data());a.node.address=a.data+8;
+    trackOne(a,a.data,WatchedKind::data,1);
+    trackOne(a,a.node.address,WatchedKind::node,1);
+    if(!mightWatch(a.data)||!mightWatch(a.node.address)) return 9;
+    unsigned entries=0;for(auto& w:history) if(w.address) ++entries;
+    trackOne(a,a.data,WatchedKind::data,1);
+    unsigned after=0;for(auto& w:history) if(w.address) ++after;
+    if(entries!=2||after!=2 || mightWatch(a.data+0x1000)) return 10;
+    if(!testMidHook()) return 11;
     return 0;
 }
 #endif

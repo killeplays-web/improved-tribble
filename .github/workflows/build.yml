@@ -12,7 +12,7 @@ jobs:
       - run: cmake -S . -B build -A x64
       - run: cmake --build build --config Release --parallel
       - run: ctest --test-dir build -C Release --output-on-failure
-      - run: cmake --install build --config Release --prefix package
+      - run: cmake --install build --config Release --prefix package --component Runtime
       - uses: actions/upload-artifact@v4
         with:
           name: WeaponNodeTrace
