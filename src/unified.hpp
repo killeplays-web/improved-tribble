@@ -1,4 +1,4 @@
-bool traceFormIDs=true,traceEffects=true,traceCombatStrings=true,traceStringRelease=false;
+bool traceFormIDs=true,traceEffects=true,traceCombatStrings=true,traceStringRelease=false,traceFormRequests=false;
 bool equalBytes(U,std::initializer_list<unsigned char>);
 bool executable(U);
 U jumpTarget(U);
@@ -14,7 +14,7 @@ std::array<std::atomic<U>,uWatchSlots> uWatch{};
 std::atomic<U> uDropped{},uWatchEvicted{},uTotal{};
 U uFull{},uStackCount{},uRecordsUsed{};
 U cetBase{};
-SafetyHookMid* uForm{},*uList{},*uActor{},*uEffectIn{},*uEffectDispatch{},*uEffectDtor{},*uString{},*uRelease{};
+SafetyHookMid* uForm{},*uFormEntry{},*uList{},*uActor{},*uEffectIn{},*uEffectDispatch{},*uEffectDtor{},*uString{},*uRelease{};
 thread_local U uActorList{},uActorPtr{},uActorEpoch{};
 thread_local D uActorId{};
 unsigned uIndex(U x,unsigned mask) {
@@ -32,7 +32,7 @@ bool uWatched(U a) {
 }
 URecord* uFind(const char* event,U object,U caller,U key,D id,D type) {
     unsigned start=uIndex(object^(caller<<1)^(key<<3)^id^type^reinterpret_cast<U>(event),uSlots-1);
-    for(unsigned i=0;i<uSlots;++i) {
+    for(unsigned i=0;i<64;++i) {
         auto& r=uRecords[(start+i)&(uSlots-1)];
         if(!r.event) {
             r.event=event;r.object=object;r.caller=caller;r.key=key;r.id=id;r.type=type;
@@ -85,6 +85,20 @@ void unifiedHeap(const char* event,U a,U caller,U size) {
     if(active.load(std::memory_order_relaxed) && uWatched(a))
         uRecord(event,a,caller,0,0,0,size,unknown);
 }
+void formRequest(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed)) return;
+    D id=static_cast<D>(c.rdx);
+    if((id&0xff000000)!=0xff000000) return;
+    U caller=get<U>(c.rsp),object=0;
+    if(caller==imageBase+0x310BC2) object=c.rsi;
+    else if(caller==imageBase+0x3127CF) object=c.rbp;
+    else if(caller==imageBase+0x31367B) object=c.r14;
+    D actual=0;bool matched=object && read(object+0x14,actual) && actual==id;
+    D type=matched?get<unsigned char>(object+0x1A):0;
+    U vt=matched?get<U>(object,unknown):unknown;
+    if(matched) uTrack(object);
+    uRecord("FORMID_RELEASE_REQUEST",object,caller,matched?1:0,id,type,c.rcx,vt);
+}
 void formReject(SafetyHookContext& c) {
     if(!active.load(std::memory_order_relaxed)) return;
     D id=static_cast<D>(c.rdi);
@@ -119,10 +133,19 @@ void effectList(SafetyHookContext& c) {
 void effectSample(const char* name,U object,U caller,U site,SafetyHookContext& c) {
     if(!active.load(std::memory_order_relaxed) || !object) return;
     U vt=get<U>(object,unknown);
-    U flags=get<D>(object+8,D(-1));
+    U refs=get<D>(object+8,D(-1));
+    U spell=get<U>(object+0x48,unknown),effectItem=get<U>(object+0x50,unknown);
+    D spellId=0;
+    if(ptr(spell) && imageAddress(get<U>(spell))) spellId=get<D>(spell+0x14);
     uTrack(object);
     auto x=engineContext(c,imageBase+site);
-    uRecord(name,object,caller,0,0,0,flags,vt,&x,!imageAddress(vt));
+    uRecord(name,object,caller,effectItem,spellId,0,refs,vt,&x,!imageAddress(vt));
+    if(imageAddress(vt)) {
+        U target=get<U>(object+0x58,unknown);
+        D flags=get<D>(object+0x84,D(-1));
+        D unique=get<std::uint16_t>(object+0x8C,0xffff);
+        uRecord("EFFECT_METADATA",object,0,spell,spellId,unique,target,flags);
+    }
 }
 void effectEnter(SafetyHookContext& c) {
     effectSample("EFFECT_CLEANUP_ENTER",c.rcx,get<U>(c.rsp),0xB759C0,c);
@@ -179,9 +202,11 @@ void installUnified() {
         }
         if(target==cetBase+0x5D630 && equalBytes(target,{0x48,0x89,0x6C,0x24,0x20,0x57,0x48,0x83,0xEC,0x30,0x8B,0xFA,0x48,0x8B,0xE9})
             && equalBytes(cetBase+0x5D6E6,{0xF0,0x0F,0xB1,0x4A,0x04,0xEB,0x04,0xF0,0xFF,0x4A,0x04})
-            && equalBytes(cetBase+0x5D701,{0x48,0x0F,0x45,0xC8,0xF0,0xFF,0x01}))
+            && equalBytes(cetBase+0x5D701,{0x48,0x0F,0x45,0xC8,0xF0,0xFF,0x01})) {
             uInstall("cetweaks_form_rejection",cetBase+0x5D6F1,{0x84,0xDB,0x48,0x8D,0x05,0x6E,0x92,0x4D,0x00,0x48,0x8D,0x0D,0xAB,0x92,0x4D,0x00},9,uForm,&formReject);
-        else std::fputs("UNIFIED_HOOK_SKIP cetweaks_form_rejection reason=unknown-chain-or-build\n",output);
+            if(traceFormRequests)
+                uInstall("cetweaks_form_request",target,{0x48,0x89,0x6C,0x24,0x20,0x57,0x48,0x83,0xEC,0x30,0x8B,0xFA},5,uFormEntry,&formRequest);
+        } else std::fputs("UNIFIED_HOOK_SKIP cetweaks_form_rejection reason=unknown-chain-or-build\n",output);
     }
     if(traceEffects) {
         uInstall("actor_effect_list",imageBase+0xC86346,{0x33,0xD2,0x48,0x8B,0xC8,0xE8,0x40,0x36,0xF0,0xFF},5,uActor,&actorList);
@@ -198,11 +223,13 @@ void installUnified() {
 }
 bool testUnified() {
     unifiedReset();
-    auto* a=uFind("test",0x1234,0x4321,0,0xff001234,0);
+    const char* event="test";
+    auto* a=uFind(event,0x1234,0x4321,0,0xff001234,0);
     if(!a) return false;
     a->count=2;
-    if(uFind("test",0x1234,0x4321,0,0xff001234,0)!=a || a->count!=2) return false;
-    if(uFind("test",0x1234,0x4321,1,0xff001234,0)==a) return false;
+    if(uFind(event,0x1234,0x4321,0,0xff001234,0)!=a || a->count!=2) return false;
+    auto* b=uFind(event,0x1234,0x4321,1,0xff001234,0);
+    if(!b || b==a) return false;
     uTrack(0x123450);if(!uWatched(0x123450)) return false;
     unifiedReset();return !uWatched(0x123450) && !uRecordsUsed;
 }

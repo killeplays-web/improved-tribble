@@ -708,6 +708,7 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     traceEffects=config("TraceEffects",1)!=0;
     traceCombatStrings=config("TraceCombatStrings",1)!=0;
     traceStringRelease=config("TraceStringRelease",0)!=0;
+    traceFormRequests=config("TraceFormRequests",0)!=0;
     if(!imageBase || fopen_s(&output,"Data\\F4SE\\Plugins\\WeaponNodeTrace.log","a") || !output) return false;
     SYSTEMTIME t{};GetLocalTime(&t);
     std::fprintf(output,"\nSESSION v5 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
