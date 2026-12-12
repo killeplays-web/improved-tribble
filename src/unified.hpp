@@ -7,12 +7,12 @@ constexpr unsigned uSlots=8192,uWatchSlots=16384;
 struct URecord {
     const char* event{};
     U object{},caller{},key{},count{},reported{},first{},last{},aux{},header{},gen{},launch{},serial{};
-    D id{},tid{},type{};
+    D id{},tid{},type{}; unsigned state{};
 };
 std::array<URecord,uSlots> uRecords{};
 std::array<std::atomic<U>,uWatchSlots> uWatch{};
 std::atomic<U> uDropped{},uWatchEvicted{},uTotal{};
-U uFull{},uStackCount{},uRecordsUsed{},uSerial{},uGeneration{},uLaunch{},uLedgerEvicted{};
+U uFull{},uStackCount{},uRecordsUsed{},uSerial{},uGeneration{},uLaunch{},uLedgerEvicted{},uRecordEvicted{};
 enum class GAction : unsigned { sample, construct, launch, destruct, freeEnter, freeReturn, allocate };
 struct GRecord { U address{},gen{},launch{},last{}; unsigned state{}; };
 std::array<GRecord,uWatchSlots> uLedger{};
@@ -57,6 +57,7 @@ bool uWatched(U a) {
 }
 URecord* uFind(const char* event,U object,U caller,U key,D id,D type,U gen=0,U launch=0) {
     unsigned start=uIndex(object^(caller<<1)^(key<<3)^id^type^gen^(launch<<7)^reinterpret_cast<U>(event),uSlots-1);
+    URecord* victim=nullptr;
     for(unsigned i=0;i<64;++i) {
         auto& r=uRecords[(start+i)&(uSlots-1)];
         if(!r.event) {
@@ -64,6 +65,11 @@ URecord* uFind(const char* event,U object,U caller,U key,D id,D type,U gen=0,U l
             ++uRecordsUsed;return &r;
         }
         if(r.event==event && r.object==object && r.caller==caller && r.key==key && r.id==id && r.type==type && r.gen==gen && r.launch==launch) return &r;
+        if(r.count==r.reported && (!victim || r.last<victim->last)) victim=&r;
+    }
+    if(victim) {
+        ++uRecordEvicted;*victim={};victim->event=event;victim->object=object;victim->caller=caller;victim->key=key;victim->id=id;victim->type=type;victim->gen=gen;victim->launch=launch;
+        return victim;
     }
     return nullptr;
 }
@@ -71,8 +77,8 @@ void uEmit(URecord& r) {
     if(!output || written>=maxEvents) return;
     char caller[320]{};
     location(r.caller,caller,sizeof(caller));
-    std::fprintf(output,"UNIFIED tick=%llu epoch=%llu event=%s id=%08lX object=%016llX caller=%s key=%016llX type=%lu aux=%016llX header=%016llX count=%llu delta=%llu first=%llu last=%llu last_tid=%lu generation=%llu launch=%llu serial=%llu\n",
-        GetTickCount64(),epoch.load(),r.event,static_cast<unsigned long>(r.id),r.object,caller,r.key,static_cast<unsigned long>(r.type),r.aux,r.header,r.count,r.count-r.reported,r.first,r.last,static_cast<unsigned long>(r.tid),r.gen,r.launch,r.serial);
+    std::fprintf(output,"UNIFIED tick=%llu epoch=%llu event=%s id=%08lX object=%016llX caller=%s key=%016llX type=%lu aux=%016llX header=%016llX count=%llu delta=%llu first=%llu last=%llu last_tid=%lu generation=%llu launch=%llu serial=%llu generation_state=%u\n",
+        GetTickCount64(),epoch.load(),r.event,static_cast<unsigned long>(r.id),r.object,caller,r.key,static_cast<unsigned long>(r.type),r.aux,r.header,r.count,r.count-r.reported,r.first,r.last,static_cast<unsigned long>(r.tid),r.gen,r.launch,r.serial,r.state);
     r.reported=r.count;++written;
 }
 U uRecord(const char* event,U object,U caller,U key,D id,D type,U aux,U header,const CONTEXT* seed=nullptr,bool stack=false,GAction action=GAction::sample,U expected=0) {
@@ -87,10 +93,11 @@ U uRecord(const char* event,U object,U caller,U key,D id,D type,U aux,U header,c
         else {
             bool first=!r->count;
             r->last=GetTickCount64();if(first) r->first=r->last;
-            ++r->count;r->serial=++uSerial;r->tid=GetCurrentThreadId();r->aux=aux;r->header=header;
-            if(first && written<maxEvents) {
+            ++r->count;r->state=stamp.state;r->serial=++uSerial;r->tid=GetCurrentThreadId();r->aux=aux;r->header=header;
+            bool urgent=std::strstr(event,"INVALID")!=nullptr;
+            if(written<maxEvents && (urgent || (first && stack && uStackCount<128))) {
                 uEmit(*r);
-                if(stack && uStackCount<128) {++uStackCount;stackLines(caller,seed);}
+                if(stack && (uStackCount<128 || urgent) && uStackCount<256) {++uStackCount;stackLines(caller,seed);}
                 std::fflush(output);
             }
         }
@@ -100,13 +107,13 @@ U uRecord(const char* event,U object,U caller,U key,D id,D type,U aux,U header,c
 void unifiedFlush() {
     if(!output) return;
     unsigned emitted=0;
-    for(auto& r:uRecords) if(r.event && r.count!=r.reported && emitted<256 && written<maxEvents) {uEmit(r);++emitted;}
-    std::fprintf(output,"UNIFIED_COVERAGE tick=%llu epoch=%llu total=%llu dropped=%llu table_full=%llu keys=%llu watch_evictions=%llu stack_samples=%llu ledger_evictions=%llu generation_seq=%llu launch_seq=%llu capped=%u\n",
-        GetTickCount64(),epoch.load(),uTotal.load(),uDropped.load(),uFull,uRecordsUsed,uWatchEvicted.load(),uStackCount,uLedgerEvicted,uGeneration,uLaunch,unsigned(written>=maxEvents));
+    for(auto& r:uRecords) if(r.event && r.count!=r.reported && emitted<1024 && written<maxEvents) {uEmit(r);++emitted;}
+    std::fprintf(output,"UNIFIED_COVERAGE tick=%llu epoch=%llu total=%llu dropped=%llu table_full=%llu keys=%llu watch_evictions=%llu stack_samples=%llu ledger_evictions=%llu record_evictions=%llu generation_seq=%llu launch_seq=%llu capped=%u\n",
+        GetTickCount64(),epoch.load(),uTotal.load(),uDropped.load(),uFull,uRecordsUsed,uWatchEvicted.load(),uStackCount,uLedgerEvicted,uRecordEvicted,uGeneration,uLaunch,unsigned(written>=maxEvents));
 }
 void unifiedReset() {
-    uRecords={};uLedger={};for(auto& a:uWatch) a.store(0,std::memory_order_relaxed);
-    uTotal=0;uDropped=0;uWatchEvicted=0;uLedgerEvicted=0;uFull=0;uStackCount=0;uRecordsUsed=0;
+    uRecords.fill(URecord{});uLedger.fill(GRecord{});for(auto& a:uWatch) a.store(0,std::memory_order_relaxed);
+    uTotal=0;uDropped=0;uWatchEvicted=0;uLedgerEvicted=0;uRecordEvicted=0;uFull=0;uStackCount=0;uRecordsUsed=0;
 }
 U unifiedHeap(const char* event,U a,U caller,U size,U expected) {
     if(!active.load(std::memory_order_relaxed) || (!expected && !uWatched(a))) return 0;
@@ -127,7 +134,7 @@ void formRequest(SafetyHookContext& c) {
     D actual=0;bool matched=object && read(object+0x14,actual) && actual==id;
     D type=matched?get<unsigned char>(object+0x1A):0;
     U vt=matched?get<U>(object,unknown):unknown;
-    if(matched) uTrack(object);
+    if(matched) uTrack(object);else object=0;
     uRecord("FORMID_RELEASE_REQUEST",object,caller,matched?1:0,id,type,c.rcx,vt);
 }
 void formReject(SafetyHookContext& c) {
@@ -170,7 +177,7 @@ void effectSample(const char* name,U object,U caller,U site,SafetyHookContext& c
     if(ptr(spell) && imageAddress(get<U>(spell))) spellId=get<D>(spell+0x14);
     uTrack(object);
     auto x=engineContext(c,imageBase+site);
-    uRecord(name,object,caller,effectItem,spellId,0,refs,vt,&x,!imageAddress(vt),
+    uRecord(imageAddress(vt)?name:"EFFECT_INVALID_VTABLE",object,caller,effectItem,spellId,0,refs,vt,&x,!imageAddress(vt),
         site==0xB73B06?GAction::destruct:GAction::sample);
     if(imageAddress(vt) && ptr(effectItem)) {
         U mgef=get<U>(effectItem+0x10,unknown);
@@ -286,7 +293,7 @@ void uChain(const char* label,U a) {
     }
 }
 void installUnified() {
-    std::fputs("UNIFIED: observations only; address matches may be historical; object samples do not establish ownership; bounded aggregation and stack samples; optional string release covers stock body only.\n",output);
+    std::fputs("UNIFIED: observations only; generation_state=0 unknown,1 allocation,2 constructor,3 destructor,4 free entry,5 free return; launch serial may change without allocation; late free returns do not change new generation; bounded tables, drops and evictions reported; optional string release covers stock body only.\n",output);
     uChain("form_release",imageBase+0x2E6BA0);
     uChain("string_release",imageBase+0x167D4A0);
     uChain("effect_destructor",imageBase+0xB73AF0);
