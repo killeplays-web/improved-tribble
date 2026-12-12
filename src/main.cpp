@@ -328,14 +328,14 @@ void sizedFreeHook(void* p) {
         lifecycle("ENGINE_DELETE_REQUEST",a,reinterpret_cast<U>(_ReturnAddress()),imageBase+0x1E03A0);
     oldSizedFree(p);
 }
-void unifiedHeap(const char*,U,U,U);
+U unifiedHeap(const char*,U,U,U,U=0);
 void freeHook(void* self,void* p,bool aligned) {
     U a=reinterpret_cast<U>(p),caller=reinterpret_cast<U>(_ReturnAddress());
     bool watch=active.load(std::memory_order_relaxed)&&mightWatch(a);
     if(watch) lifecycle("DEALLOCATE_ENTER",a,caller,heapFreeTarget,aligned);
-    unifiedHeap("U_FREE_ENTER",a,caller,unknown);
+    U unifiedToken=unifiedHeap("U_FREE_ENTER",a,caller,unknown);
     oldHeapFree(self,p,aligned);
-    unifiedHeap("U_FREE_RETURN",a,caller,unknown);
+    if(unifiedToken) unifiedHeap("U_FREE_RETURN",a,caller,unknown,unifiedToken);
     if(watch) lifecycle("DEALLOCATE_RETURN",a,caller,heapFreeTarget,aligned);
 }
 void* allocHook(void* self,size_t size,D alignment,bool required) {
@@ -693,7 +693,7 @@ void loadTargets() {
 }
 
 extern "C" {
-__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,5,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
+__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,6,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
 __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     if(!f4se || f4se->isEditor || f4se->runtimeVersion!=runtime || !f4se->query || !f4se->handle) return false;
     imageBase=reinterpret_cast<U>(GetModuleHandleW(nullptr));
@@ -709,9 +709,11 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     traceCombatStrings=config("TraceCombatStrings",1)!=0;
     traceStringRelease=config("TraceStringRelease",0)!=0;
     traceFormRequests=config("TraceFormRequests",0)!=0;
+    traceProjectiles=config("TraceProjectiles",1)!=0;
+    traceGenerations=config("TraceGenerations",1)!=0;
     if(!imageBase || fopen_s(&output,"Data\\F4SE\\Plugins\\WeaponNodeTrace.log","a") || !output) return false;
     SYSTEMTIME t{};GetLocalTime(&t);
-    std::fprintf(output,"\nSESSION v5 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
+    std::fprintf(output,"\nSESSION v6 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
         unsigned(t.wYear),unsigned(t.wMonth),unsigned(t.wDay),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),
         static_cast<unsigned long>(runtime),imageBase,pollMs,static_cast<unsigned long>(weaponFilter));
     std::fprintf(output,"CLOCK_ANCHOR tick=%llu local_time=%02u:%02u:%02u.%03u\n",GetTickCount64(),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),unsigned(t.wMilliseconds));

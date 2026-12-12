@@ -1,20 +1,45 @@
-bool traceFormIDs=true,traceEffects=true,traceCombatStrings=true,traceStringRelease=false,traceFormRequests=false;
+bool traceFormIDs=true,traceEffects=true,traceCombatStrings=true,traceStringRelease=false,traceFormRequests=false,traceProjectiles=true,traceGenerations=true;
 bool equalBytes(U,std::initializer_list<unsigned char>);
 bool executable(U);
 U jumpTarget(U);
 void printSite(const char*,U);
-constexpr unsigned uSlots=4096,uWatchSlots=8192;
+constexpr unsigned uSlots=8192,uWatchSlots=16384;
 struct URecord {
     const char* event{};
-    U object{},caller{},key{},count{},reported{},first{},last{},aux{},header{};
+    U object{},caller{},key{},count{},reported{},first{},last{},aux{},header{},gen{},launch{},serial{};
     D id{},tid{},type{};
 };
 std::array<URecord,uSlots> uRecords{};
 std::array<std::atomic<U>,uWatchSlots> uWatch{};
 std::atomic<U> uDropped{},uWatchEvicted{},uTotal{};
-U uFull{},uStackCount{},uRecordsUsed{};
+U uFull{},uStackCount{},uRecordsUsed{},uSerial{},uGeneration{},uLaunch{},uLedgerEvicted{};
+enum class GAction : unsigned { sample, construct, launch, destruct, freeEnter, freeReturn, allocate };
+struct GRecord { U address{},gen{},launch{},last{}; unsigned state{}; };
+std::array<GRecord,uWatchSlots> uLedger{};
+struct GStamp { U gen{},launch{}; unsigned state{}; };
+unsigned uIndex(U,unsigned);
+GStamp generationStep(U address,GAction action,U expected=0) {
+    if(!traceGenerations || !ptr(address)) return {};
+    auto& g=uLedger[uIndex(address,uWatchSlots-1)];
+    if(g.address!=address) {
+        if(action==GAction::freeReturn) return {expected,0,0};
+        if(g.address) ++uLedgerEvicted;
+        g={address,++uGeneration,0,0,0};
+    }
+    if(action==GAction::freeReturn && expected!=g.gen) return {expected,0,0};
+    if(action==GAction::allocate) {g.gen=++uGeneration;g.launch=0;g.state=1;}
+    else if(action==GAction::construct) {
+        if(g.state!=1) {g.gen=++uGeneration;g.launch=0;}
+        g.state=2;
+    } else if(action==GAction::launch) {g.launch=++uLaunch;}
+    else if(action==GAction::destruct) g.state=3;
+    else if(action==GAction::freeEnter) g.state=4;
+    else if(action==GAction::freeReturn) g.state=5;
+    g.last=++uSerial;
+    return {g.gen,g.launch,g.state};
+}
 U cetBase{};
-SafetyHookMid* uForm{},*uFormEntry{},*uList{},*uActor{},*uEffectIn{},*uEffectDispatch{},*uEffectDtor{},*uString{},*uRelease{};
+SafetyHookMid* uForm{},*uFormEntry{},*uList{},*uActor{},*uEffectIn{},*uEffectDispatch{},*uEffectDtor{},*uString{},*uRelease{},*uProjectileCtor{},*uProjectileCtor2{},*uProjectileLaunch{},*uProjectileComplete{},*uProjectileKill{},*uProjectileDtor{},*uEffectCtor{},*uIdAssign{};
 thread_local U uActorList{},uActorPtr{},uActorEpoch{};
 thread_local D uActorId{};
 unsigned uIndex(U x,unsigned mask) {
@@ -30,15 +55,15 @@ void uTrack(U a) {
 bool uWatched(U a) {
     return a && uWatch[uIndex(a,uWatchSlots-1)].load(std::memory_order_relaxed)==a;
 }
-URecord* uFind(const char* event,U object,U caller,U key,D id,D type) {
-    unsigned start=uIndex(object^(caller<<1)^(key<<3)^id^type^reinterpret_cast<U>(event),uSlots-1);
+URecord* uFind(const char* event,U object,U caller,U key,D id,D type,U gen=0,U launch=0) {
+    unsigned start=uIndex(object^(caller<<1)^(key<<3)^id^type^gen^(launch<<7)^reinterpret_cast<U>(event),uSlots-1);
     for(unsigned i=0;i<64;++i) {
         auto& r=uRecords[(start+i)&(uSlots-1)];
         if(!r.event) {
-            r.event=event;r.object=object;r.caller=caller;r.key=key;r.id=id;r.type=type;
+            r.event=event;r.object=object;r.caller=caller;r.key=key;r.id=id;r.type=type;r.gen=gen;r.launch=launch;
             ++uRecordsUsed;return &r;
         }
-        if(r.event==event && r.object==object && r.caller==caller && r.key==key && r.id==id && r.type==type) return &r;
+        if(r.event==event && r.object==object && r.caller==caller && r.key==key && r.id==id && r.type==type && r.gen==gen && r.launch==launch) return &r;
     }
     return nullptr;
 }
@@ -46,21 +71,23 @@ void uEmit(URecord& r) {
     if(!output || written>=maxEvents) return;
     char caller[320]{};
     location(r.caller,caller,sizeof(caller));
-    std::fprintf(output,"UNIFIED tick=%llu epoch=%llu event=%s id=%08lX object=%016llX caller=%s key=%016llX type=%lu aux=%016llX header=%016llX count=%llu delta=%llu first=%llu last=%llu last_tid=%lu\n",
-        GetTickCount64(),epoch.load(),r.event,static_cast<unsigned long>(r.id),r.object,caller,r.key,static_cast<unsigned long>(r.type),r.aux,r.header,r.count,r.count-r.reported,r.first,r.last,static_cast<unsigned long>(r.tid));
+    std::fprintf(output,"UNIFIED tick=%llu epoch=%llu event=%s id=%08lX object=%016llX caller=%s key=%016llX type=%lu aux=%016llX header=%016llX count=%llu delta=%llu first=%llu last=%llu last_tid=%lu generation=%llu launch=%llu serial=%llu\n",
+        GetTickCount64(),epoch.load(),r.event,static_cast<unsigned long>(r.id),r.object,caller,r.key,static_cast<unsigned long>(r.type),r.aux,r.header,r.count,r.count-r.reported,r.first,r.last,static_cast<unsigned long>(r.tid),r.gen,r.launch,r.serial);
     r.reported=r.count;++written;
 }
-void uRecord(const char* event,U object,U caller,U key,D id,D type,U aux,U header,const CONTEXT* seed=nullptr,bool stack=false) {
-    if(!active.load(std::memory_order_relaxed)) return;
+U uRecord(const char* event,U object,U caller,U key,D id,D type,U aux,U header,const CONTEXT* seed=nullptr,bool stack=false,GAction action=GAction::sample,U expected=0) {
+    if(!active.load(std::memory_order_relaxed)) return 0;
     U ep=epoch.load(std::memory_order_relaxed);++uTotal;
-    if(!TryAcquireSRWLockExclusive(&lock)) {++uDropped;return;}
+    if(!TryAcquireSRWLockExclusive(&lock)) {++uDropped;return 0;}
+    U token=0;
     if(active.load() && ep==epoch.load()) {
-        auto* r=uFind(event,object,caller,key,id,type);
+        auto stamp=generationStep(object,action,expected);token=stamp.gen;
+        auto* r=uFind(event,object,caller,key,id,type,stamp.gen,stamp.launch);
         if(!r) ++uFull;
         else {
             bool first=!r->count;
             r->last=GetTickCount64();if(first) r->first=r->last;
-            ++r->count;r->tid=GetCurrentThreadId();r->aux=aux;r->header=header;
+            ++r->count;r->serial=++uSerial;r->tid=GetCurrentThreadId();r->aux=aux;r->header=header;
             if(first && written<maxEvents) {
                 uEmit(*r);
                 if(stack && uStackCount<128) {++uStackCount;stackLines(caller,seed);}
@@ -68,22 +95,26 @@ void uRecord(const char* event,U object,U caller,U key,D id,D type,U aux,U heade
             }
         }
     }
-    ReleaseSRWLockExclusive(&lock);
+    ReleaseSRWLockExclusive(&lock);return token;
 }
 void unifiedFlush() {
     if(!output) return;
     unsigned emitted=0;
     for(auto& r:uRecords) if(r.event && r.count!=r.reported && emitted<256 && written<maxEvents) {uEmit(r);++emitted;}
-    std::fprintf(output,"UNIFIED_COVERAGE tick=%llu epoch=%llu total=%llu dropped=%llu table_full=%llu keys=%llu watch_evictions=%llu stack_samples=%llu capped=%u\n",
-        GetTickCount64(),epoch.load(),uTotal.load(),uDropped.load(),uFull,uRecordsUsed,uWatchEvicted.load(),uStackCount,unsigned(written>=maxEvents));
+    std::fprintf(output,"UNIFIED_COVERAGE tick=%llu epoch=%llu total=%llu dropped=%llu table_full=%llu keys=%llu watch_evictions=%llu stack_samples=%llu ledger_evictions=%llu generation_seq=%llu launch_seq=%llu capped=%u\n",
+        GetTickCount64(),epoch.load(),uTotal.load(),uDropped.load(),uFull,uRecordsUsed,uWatchEvicted.load(),uStackCount,uLedgerEvicted,uGeneration,uLaunch,unsigned(written>=maxEvents));
 }
 void unifiedReset() {
-    uRecords={};for(auto& a:uWatch) a.store(0,std::memory_order_relaxed);
-    uTotal=0;uDropped=0;uWatchEvicted=0;uFull=0;uStackCount=0;uRecordsUsed=0;
+    uRecords={};uLedger={};for(auto& a:uWatch) a.store(0,std::memory_order_relaxed);
+    uTotal=0;uDropped=0;uWatchEvicted=0;uLedgerEvicted=0;uFull=0;uStackCount=0;uRecordsUsed=0;
 }
-void unifiedHeap(const char* event,U a,U caller,U size) {
-    if(active.load(std::memory_order_relaxed) && uWatched(a))
-        uRecord(event,a,caller,0,0,0,size,unknown);
+U unifiedHeap(const char* event,U a,U caller,U size,U expected) {
+    if(!active.load(std::memory_order_relaxed) || (!expected && !uWatched(a))) return 0;
+    GAction act=GAction::sample;
+    if(!std::strcmp(event,"U_FREE_ENTER")) act=GAction::freeEnter;
+    else if(!std::strcmp(event,"U_FREE_RETURN")) {if(!expected) return 0;act=GAction::freeReturn;}
+    else if(!std::strcmp(event,"U_ALLOC_ADDRESS_MATCH")) act=GAction::allocate;
+    return uRecord(event,a,caller,0,0,0,size,unknown,nullptr,false,act,expected);
 }
 void formRequest(SafetyHookContext& c) {
     if(!active.load(std::memory_order_relaxed)) return;
@@ -112,7 +143,7 @@ void formReject(SafetyHookContext& c) {
     D actual=0;bool matched=object && read(object+0x14,actual) && actual==id;
     D type=matched?get<unsigned char>(object+0x1A):0;
     U vt=matched?get<U>(object,unknown):unknown;
-    if(matched) uTrack(object);
+    if(matched) uTrack(object);else object=0;
     auto x=engineContext(c,cetBase+0x5D6F1);
     uRecord(duplicate?"FORMID_DUPLICATE_REJECT":"FORMID_OWNED_REJECT",object,caller,matched?1:0,id,type,c.rbp,vt,&x,true);
 }
@@ -139,7 +170,15 @@ void effectSample(const char* name,U object,U caller,U site,SafetyHookContext& c
     if(ptr(spell) && imageAddress(get<U>(spell))) spellId=get<D>(spell+0x14);
     uTrack(object);
     auto x=engineContext(c,imageBase+site);
-    uRecord(name,object,caller,effectItem,spellId,0,refs,vt,&x,!imageAddress(vt));
+    uRecord(name,object,caller,effectItem,spellId,0,refs,vt,&x,!imageAddress(vt),
+        site==0xB73B06?GAction::destruct:GAction::sample);
+    if(imageAddress(vt) && ptr(effectItem)) {
+        U mgef=get<U>(effectItem+0x10,unknown);
+        if(ptr(mgef) && get<U>(mgef)==imageBase+0x246C6C0) {
+            D mgefId=get<D>(mgef+0x14);
+            uRecord("EFFECT_MGEF",object,caller,mgef, mgefId,0,spellId,effectItem);
+        }
+    }
     if(imageAddress(vt)) {
         U target=get<U>(object+0x58,unknown);
         D flags=get<D>(object+0x84,D(-1));
@@ -168,6 +207,63 @@ void stringRelease(SafetyHookContext& c) {
     if(!active.load(std::memory_order_relaxed) || !uWatched(c.rdx)) return;
     D hdr=get<D>(c.rdx+8,D(-1));
     uRecord("STRING_RELEASE_HEADER",c.rdx,imageBase+0x167D4E4,0,0,0,c.rsi,hdr);
+}
+D uFormId(U p) {
+    return ptr(p) && imageAddress(get<U>(p))?get<D>(p+0x14):0;
+}
+bool projectileType(U v) {
+    constexpr U types[]{0x257FCF8,0x257EFE8,0x2579E68,0x257DB78,0x257B2F0,0x257D158,0x257BD28,0x257A888};
+    for(U t:types) if(v==imageBase+t) return true;
+    return false;
+}
+void projectileCtor(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed)) return;
+    uTrack(c.rdi);
+    auto x=engineContext(c,imageBase+0xE41857);
+    uRecord("PROJECTILE_CTOR_PATH",c.rdi,get<U>(c.rsp+0x28),0,0,0,0,imageBase+0x257FCF8,&x,false,GAction::construct);
+}
+void projectileCtor2(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed)) return;
+    uTrack(c.rsi);
+    auto x=engineContext(c,imageBase+0xE41A8A);
+    uRecord("PROJECTILE_CTOR_LAUNCHDATA_PATH",c.rsi,get<U>(c.rsp+0x28),0,0,0,0,imageBase+0x257FCF8,&x,false,GAction::construct);
+}
+void projectileLaunch(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed) || !projectileType(get<U>(c.rbx))) return;
+    U a=c.rbx,ld=c.rsi,caller=get<U>(c.rbp+0x5F);
+    D id=uFormId(a),base=uFormId(get<U>(ld+0x18)),shooter=uFormId(get<U>(ld+0x20));
+    D fresh=get<unsigned char>(c.rbp+0x6F,0xff);
+    uTrack(a);
+    auto x=engineContext(c,imageBase+0xE424C7);
+    uRecord("PROJECTILE_LAUNCH_PATH",a,caller,base,id,fresh,shooter,get<U>(a),&x,true,GAction::launch);
+}
+void projectileComplete(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed) || !projectileType(get<U>(c.rbx))) return;
+    U a=c.rbx,caller=get<U>(c.rbp+0x5F);
+    uTrack(a);
+    uRecord("PROJECTILE_HANDLE_PUBLISH_PATH",a,caller,0,uFormId(a),0,get<D>(a+0x1A8),get<U>(a));
+}
+void projectileKill(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed) || !projectileType(get<U>(c.rcx))) return;
+    U a=c.rcx;uTrack(a);
+    auto x=engineContext(c,imageBase+0xE43740);
+    uRecord("PROJECTILE_KILL_REQUEST",a,get<U>(c.rsp),0,uFormId(a),0,get<U>(a+0x260),get<U>(a),&x,true);
+}
+void projectileDtor(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed)) return;
+    U a=c.rcx;uTrack(a);
+    auto x=engineContext(c,imageBase+0xE41CAF);
+    uRecord("PROJECTILE_BASE_DTOR_PATH",a,get<U>(c.rsp+0x68),0,uFormId(a),0,get<U>(a+0x1A0),get<U>(a),&x,false,GAction::destruct);
+}
+void effectCtor(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed)) return;
+    uTrack(c.rbx);
+    auto x=engineContext(c,imageBase+0xB7391E);
+    uRecord("EFFECT_CTOR_PATH",c.rbx,get<U>(c.rsp+0x48),0,0,0,0,imageBase+0x25471D0,&x,false,GAction::construct);
+}
+void formAssign(SafetyHookContext& c) {
+    if(!active.load(std::memory_order_relaxed) || !uWatched(c.r14)) return;
+    uRecord("TRACKED_FORMID_ASSIGN_PATH",c.r14,imageBase+0x31367B,0,static_cast<D>(c.rbp),0,get<D>(c.r14+0x14),get<U>(c.r14));
 }
 void uInstall(const char* name,U a,std::initializer_list<unsigned char> sig,size_t len,SafetyHookMid*& storage,safetyhook::MidHookFn fn) {
     if(!executable(a)||!equalBytes(a,sig)) {
@@ -208,7 +304,18 @@ void installUnified() {
                 uInstall("cetweaks_form_request",target,{0x48,0x89,0x6C,0x24,0x20,0x57,0x48,0x83,0xEC,0x30,0x8B,0xFA},5,uFormEntry,&formRequest);
         } else std::fputs("UNIFIED_HOOK_SKIP cetweaks_form_rejection reason=unknown-chain-or-build\n",output);
     }
+    if(traceGenerations)
+        uInstall("tracked_formid_assign",imageBase+0x31367B,{0x41,0x89,0x6E,0x14,0x85,0xED,0x74,0x41},6,uIdAssign,&formAssign);
+    if(traceProjectiles) {
+        uInstall("projectile_ctor",imageBase+0xE41857,{0x48,0x8D,0x05,0x9A,0xE4,0x73,0x01,0x48,0x89,0x07},7,uProjectileCtor,&projectileCtor);
+        uInstall("projectile_ctor_launchdata",imageBase+0xE41A8A,{0x48,0x8D,0x05,0x67,0xE2,0x73,0x01,0x48,0x89,0x06},7,uProjectileCtor2,&projectileCtor2);
+        uInstall("projectile_launch",imageBase+0xE424C7,{0x48,0x8B,0x8B,0x60,0x02,0,0,0x48,0xBA,0xFF,0xFF,0xFF,0xFF,0xFD,0xFF,0xFF,0xFF},7,uProjectileLaunch,&projectileLaunch);
+        uInstall("projectile_publish",imageBase+0xE42B16,{0x48,0x8B,0x75,0x67,0x48,0x8B,0xD3,0x48,0x8B,0xCE},7,uProjectileComplete,&projectileComplete);
+        uInstall("projectile_kill",imageBase+0xE43740,{0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x81,0x60,0x02,0,0},6,uProjectileKill,&projectileKill);
+        uInstall("projectile_dtor",imageBase+0xE41CAF,{0x48,0x8D,0x05,0x42,0xE0,0x73,0x01,0xBA,0xC0,0x09,0,0},7,uProjectileDtor,&projectileDtor);
+    }
     if(traceEffects) {
+        uInstall("effect_ctor",imageBase+0xB7391E,{0x48,0x8D,0x05,0xAB,0x38,0x9D,0x01,0x49,0x8B,0xF9},7,uEffectCtor,&effectCtor);
         uInstall("actor_effect_list",imageBase+0xC86346,{0x33,0xD2,0x48,0x8B,0xC8,0xE8,0x40,0x36,0xF0,0xFF},5,uActor,&actorList);
         uInstall("effect_list_remove",imageBase+0xB899E0,{0x48,0x8B,0x0D,0x21,0x5E,0x77,0x02,0x48,0x8B,0xD7},7,uList,&effectList);
         uInstall("effect_cleanup_entry",imageBase+0xB759C0,{0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0x05,0x33,0x17,0x57,0x02},6,uEffectIn,&effectEnter);
@@ -231,5 +338,13 @@ bool testUnified() {
     auto* b=uFind(event,0x1234,0x4321,1,0xff001234,0);
     if(!b || b==a) return false;
     uTrack(0x123450);if(!uWatched(0x123450)) return false;
+    auto initial=generationStep(0x123450,GAction::construct);
+    auto launch=generationStep(0x123450,GAction::launch);
+    auto freed=generationStep(0x123450,GAction::freeEnter);
+    auto reused=generationStep(0x123450,GAction::allocate);
+    auto late=generationStep(0x123450,GAction::freeReturn,freed.gen);
+    auto current=generationStep(0x123450,GAction::sample);
+    if(!initial.gen || initial.gen!=launch.gen || !launch.launch || freed.gen!=initial.gen ||
+       reused.gen==freed.gen || late.gen!=freed.gen || current.gen!=reused.gen || current.state!=1) return false;
     unifiedReset();return !uWatched(0x123450) && !uRecordsUsed;
 }
