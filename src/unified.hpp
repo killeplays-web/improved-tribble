@@ -318,6 +318,7 @@ void effectDestroy(SafetyHookContext& c) {
     effectSample("EFFECT_BASE_DTOR_PATH",c.rcx,get<U>(c.rsp+0x28),0xB73B06,c);
 }
 void combatString(SafetyHookContext& c) {
+    if(traceNativeLifetime) nativeCombat(c);
     if(!active.load(std::memory_order_relaxed)) return;
     U value=unknown;bool readable=read(c.rax,value);
     D hdr=D(-1);bool headerOk=readable && (!value || read(value+8,hdr));
