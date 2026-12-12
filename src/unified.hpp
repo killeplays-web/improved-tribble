@@ -244,6 +244,7 @@ void formRequest(SafetyHookContext& c) {
     uRecord("FORMID_RELEASE_REQUEST",object,caller,matched?1:0,id,type,c.rcx,vt);
 }
 void formReject(SafetyHookContext& c) {
+    if(traceOwnership) ownershipReject(c);
     if(!active.load(std::memory_order_relaxed)) return;
     D id=static_cast<D>(c.rdi);
     if((id&0xff000000)!=0xff000000) return;
@@ -422,7 +423,7 @@ void installUnified() {
             && equalBytes(cetBase+0x5D6E6,{0xF0,0x0F,0xB1,0x4A,0x04,0xEB,0x04,0xF0,0xFF,0x4A,0x04})
             && equalBytes(cetBase+0x5D701,{0x48,0x0F,0x45,0xC8,0xF0,0xFF,0x01})) {
             uInstall("cetweaks_form_rejection",cetBase+0x5D6F1,{0x84,0xDB,0x48,0x8D,0x05,0x6E,0x92,0x4D,0x00,0x48,0x8D,0x0D,0xAB,0x92,0x4D,0x00},9,uForm,&formReject);
-            if(traceFormRequests)
+            if(traceFormRequests && !traceOwnership)
                 uInstall("cetweaks_form_request",target,{0x48,0x89,0x6C,0x24,0x20,0x57,0x48,0x83,0xEC,0x30,0x8B,0xFA},5,uFormEntry,&formRequest);
         } else std::fputs("UNIFIED_HOOK_SKIP cetweaks_form_rejection reason=unknown-chain-or-build\n",output);
     }

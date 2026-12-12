@@ -395,7 +395,10 @@ void cacheWritePath(SafetyHookContext& c,U site,U offset,bool lookup) {
 void midAssign(SafetyHookContext& c) { cacheWritePath(c,0xC82C13,0x40,true); }
 void midClear(SafetyHookContext& c) { cacheWritePath(c,0xC60FE7,0x48,false); }
 SafetyHookMid* assignHook{},*clearHook{};
+bool traceOwnership=true;
+void ownershipReject(SafetyHookContext&);
 #include "unified.hpp"
+#include "ownership.hpp"
 
 const char* statusName(Status s) {
     switch(s) {case Status::found:return "found";case Status::absent:return "absent";default:return "unavailable";}
@@ -531,6 +534,7 @@ DWORD WINAPI worker(void*) {
         }
         U now=GetTickCount64();
         if(now-lastReport>=5000 && TryAcquireSRWLockExclusive(&lock)) {
+            ownershipFlush();
             unifiedFlush();
             std::fprintf(output,"HEARTBEAT tick=%llu epoch=%llu target_calls=%llu dropped=%llu lifecycle_drops=%llu lifecycle_events=%llu history_evictions=%llu events=%llu capped=%u\n",
                 now,epoch.load(),calls.load(),dropped.load(),lifeDrops.load(),lifeEvents,historyEvictions,written,unsigned(written>=maxEvents));
@@ -647,6 +651,7 @@ void install() {
     }
     installLifecycle();
     installUnified();
+    installOwnership();
     installed.store(true);
     std::fprintf(output,"INSTALLED GetFireNode entry=%llX read=%llX mode=lifecycle hardware_breakpoints=0\n",entry-imageBase,lookupRead);
     std::fflush(output);
@@ -657,6 +662,7 @@ void install() {
 void reset(bool enabled,D reason) {
     active.store(false);
     AcquireSRWLockExclusive(&lock);
+    ownershipFlush();
     unifiedFlush();unifiedReset();
     records={};history={};rebuildWatchFilter();++epoch;
     std::fprintf(output,"SESSION_STATE epoch=%llu message=%lu active=%u\n",epoch.load(),static_cast<unsigned long>(reason),unsigned(enabled&&installed.load()));
@@ -697,7 +703,7 @@ void loadTargets() {
 }
 
 extern "C" {
-__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,7,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
+__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,8,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
 __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     if(!f4se || f4se->isEditor || f4se->runtimeVersion!=runtime || !f4se->query || !f4se->handle) return false;
     imageBase=reinterpret_cast<U>(GetModuleHandleW(nullptr));
@@ -709,6 +715,7 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     traceAllocator=config("TraceAllocator",1)!=0;
     traceWrites=config("TraceCacheWrites",1)!=0;
     traceFormIDs=config("TraceFormIDs",1)!=0;
+    traceOwnership=config("TraceFormOwnership",1)!=0;
     traceEffects=config("TraceEffects",1)!=0;
     traceCombatStrings=config("TraceCombatStrings",1)!=0;
     traceStringRelease=config("TraceStringRelease",0)!=0;
@@ -719,7 +726,7 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     if(effectSampleDivisor&(effectSampleDivisor-1)) effectSampleDivisor=64;
     if(!imageBase || fopen_s(&output,"Data\\F4SE\\Plugins\\WeaponNodeTrace.log","a") || !output) return false;
     SYSTEMTIME t{};GetLocalTime(&t);
-    std::fprintf(output,"\nSESSION v7 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
+    std::fprintf(output,"\nSESSION v8 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
         unsigned(t.wYear),unsigned(t.wMonth),unsigned(t.wDay),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),
         static_cast<unsigned long>(runtime),imageBase,pollMs,static_cast<unsigned long>(weaponFilter));
     std::fprintf(output,"CLOCK_ANCHOR tick=%llu local_time=%02u:%02u:%02u.%03u\n",GetTickCount64(),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),unsigned(t.wMilliseconds));
@@ -784,6 +791,7 @@ int main() {
     if(entries!=2||after!=2 || mightWatch(a.data+0x1000)) return 10;
     if(!testMidHook()) return 11;
     if(!testUnified()) return 12;
+    if(!testOwnership()) return 13;
     return 0;
 }
 #endif
