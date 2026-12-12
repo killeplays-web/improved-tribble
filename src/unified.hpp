@@ -1,9 +1,27 @@
 bool traceFormIDs=true,traceEffects=true,traceCombatStrings=true,traceStringRelease=false,traceFormRequests=false,traceProjectiles=true,traceGenerations=true;
+D effectSampleDivisor=64;
 bool equalBytes(U,std::initializer_list<unsigned char>);
 bool executable(U);
 U jumpTarget(U);
 void printSite(const char*,U);
-constexpr unsigned uSlots=8192,uWatchSlots=16384;
+constexpr unsigned uLaneCount=7,uLaneSlots=2048,uSlots=uLaneCount*uLaneSlots,uWatchSlots=16384;
+enum ULane : unsigned { criticalLane, formLane, projectileLane, effectLane, heapLane, stringLane, weaponLane };
+constexpr std::array<const char*,uLaneCount> laneNames{"critical","form","projectile","effect","heap","string","weapon"};
+constexpr std::array<unsigned,uLaneCount> laneBudgets{128,256,64,24,48,32,32};
+constexpr std::array<unsigned,uLaneCount> stackBudgets{16,16,4,2,0,4,2};
+struct LaneStats { U seen{},lost{},evicted{},unreported{},emitted{},window{}; unsigned lines{},stacks{},cursor{}; };
+std::array<LaneStats,uLaneCount> lanes{};
+std::array<std::atomic<U>,uLaneCount> laneDrops{};
+ULane eventLane(const char* e) {
+    if(std::strstr(e,"INVALID") || std::strstr(e,"SUSPECT")) return criticalLane;
+    if(!std::strncmp(e,"FORMID_",7) || !std::strncmp(e,"TRACKED_FORMID",14)) return formLane;
+    if(!std::strncmp(e,"PROJECTILE_",11)) return projectileLane;
+    if(!std::strncmp(e,"EFFECT_",7)) return effectLane;
+    if(!std::strncmp(e,"U_",2)) return heapLane;
+    if(std::strstr(e,"STRING")) return stringLane;
+    return weaponLane;
+}
+bool effectDetailed(U a);
 struct URecord {
     const char* event{};
     U object{},caller{},key{},count{},reported{},first{},last{},aux{},header{},gen{},launch{},serial{};
@@ -15,6 +33,12 @@ std::atomic<U> uDropped{},uWatchEvicted{},uTotal{};
 U uFull{},uStackCount{},uRecordsUsed{},uSerial{},uGeneration{},uLaunch{},uLedgerEvicted{},uRecordEvicted{};
 enum class GAction : unsigned { sample, construct, launch, destruct, freeEnter, freeReturn, allocate };
 struct GRecord { U address{},gen{},launch{},last{}; unsigned state{}; };
+struct Recent { const char* event{}; U object{},caller{},key{},aux{},header{},gen{},launch{},tick{},serial{}; D id{},type{},tid{}; unsigned state{}; };
+constexpr unsigned recentSlots=32768;
+std::array<Recent,recentSlots> recent{};
+U recentNext{},replayRows{};
+U detailedEffects{},summarizedEffects{};
+
 std::array<GRecord,uWatchSlots> uLedger{};
 struct GStamp { U gen{},launch{}; unsigned state{}; };
 unsigned uIndex(U,unsigned);
@@ -55,49 +79,91 @@ void uTrack(U a) {
 bool uWatched(U a) {
     return a && uWatch[uIndex(a,uWatchSlots-1)].load(std::memory_order_relaxed)==a;
 }
+bool effectDetailed(U a) {
+    return ptr(a) && (uIndex(a,0xffffu)&(effectSampleDivisor-1))==0;
+}
 URecord* uFind(const char* event,U object,U caller,U key,D id,D type,U gen=0,U launch=0) {
-    unsigned start=uIndex(object^(caller<<1)^(key<<3)^id^type^gen^(launch<<7)^reinterpret_cast<U>(event),uSlots-1);
+    auto lane=eventLane(event);auto& stats=lanes[lane];
+    unsigned start=uIndex(object^(caller<<1)^(key<<3)^id^type^gen^(launch<<7)^reinterpret_cast<U>(event),uLaneSlots-1);
     URecord* victim=nullptr;
     for(unsigned i=0;i<64;++i) {
-        auto& r=uRecords[(start+i)&(uSlots-1)];
+        auto& r=uRecords[unsigned(lane)*uLaneSlots+((start+i)&(uLaneSlots-1))];
         if(!r.event) {
             r.event=event;r.object=object;r.caller=caller;r.key=key;r.id=id;r.type=type;r.gen=gen;r.launch=launch;
             ++uRecordsUsed;return &r;
         }
         if(r.event==event && r.object==object && r.caller==caller && r.key==key && r.id==id && r.type==type && r.gen==gen && r.launch==launch) return &r;
-        if(r.count==r.reported && (!victim || r.last<victim->last)) victim=&r;
+        if((r.count==r.reported || lane>=projectileLane) && (!victim || (r.count==r.reported && victim->count!=victim->reported) || ((r.count==r.reported)==(victim->count==victim->reported) && r.last<victim->last))) victim=&r;
     }
     if(victim) {
-        ++uRecordEvicted;*victim={};victim->event=event;victim->object=object;victim->caller=caller;victim->key=key;victim->id=id;victim->type=type;victim->gen=gen;victim->launch=launch;
+        ++uRecordEvicted;++stats.evicted;stats.unreported+=victim->count-victim->reported;*victim={};victim->event=event;victim->object=object;victim->caller=caller;victim->key=key;victim->id=id;victim->type=type;victim->gen=gen;victim->launch=launch;
         return victim;
     }
     return nullptr;
 }
-void uEmit(URecord& r) {
-    if(!output || written>=maxEvents) return;
+void rollLane(ULane lane,U now) {
+    auto& l=lanes[lane];
+    U window=now/5000;
+    if(l.window!=window) {l.window=window;l.lines=0;l.stacks=0;}
+}
+bool canEmit(ULane lane,U now) {
+    rollLane(lane,now);return lanes[lane].lines<laneBudgets[lane];
+}
+bool uEmit(URecord& r) {
+    auto lane=eventLane(r.event);U now=GetTickCount64();
+    if(!output || !canEmit(lane,now)) return false;
     char caller[320]{};
     location(r.caller,caller,sizeof(caller));
     std::fprintf(output,"UNIFIED tick=%llu epoch=%llu event=%s id=%08lX object=%016llX caller=%s key=%016llX type=%lu aux=%016llX header=%016llX count=%llu delta=%llu first=%llu last=%llu last_tid=%lu generation=%llu launch=%llu serial=%llu generation_state=%u\n",
         GetTickCount64(),epoch.load(),r.event,static_cast<unsigned long>(r.id),r.object,caller,r.key,static_cast<unsigned long>(r.type),r.aux,r.header,r.count,r.count-r.reported,r.first,r.last,static_cast<unsigned long>(r.tid),r.gen,r.launch,r.serial,r.state);
-    r.reported=r.count;++written;
+    r.reported=r.count;++lanes[lane].lines;++lanes[lane].emitted;return true;
+}
+void rememberRecent(const char* event,U object,U caller,U key,D id,D type,U aux,U header,GStamp stamp,U now) {
+    if(!ptr(object)) return;
+    auto lane=eventLane(event);
+    if(lane!=projectileLane && lane!=heapLane && lane!=weaponLane && lane!=formLane && lane!=criticalLane && lane!=stringLane && lane!=effectLane) return;
+    recent[recentNext++%recentSlots]={event,object,caller,key,aux,header,stamp.gen,stamp.launch,now,uSerial,id,type,GetCurrentThreadId(),stamp.state};
+}
+void replayRecent(U object,U now) {
+    if(!ptr(object)) return;
+    constexpr unsigned maxRows=24;
+    std::array<const Recent*,maxRows> matches{};unsigned count=0;
+    U available=std::min<U>(recentNext,recentSlots);
+    for(U i=1;i<=available && count<maxRows;++i) {
+        const auto& e=recent[(recentNext-i)%recentSlots];
+        if(e.object==object && e.tick<=now) matches[count++]=&e;
+    }
+    auto& l=lanes[formLane];
+    for(unsigned i=count;i>0 && canEmit(formLane,now);--i) {
+        const auto& e=*matches[i-1];char caller[320]{};location(e.caller,caller,sizeof(caller));
+        std::fprintf(output,"UNIFIED_REPLAY tick=%llu epoch=%llu event=%s id=%08lX object=%016llX caller=%s key=%016llX type=%lu aux=%016llX header=%016llX generation=%llu launch=%llu serial=%llu generation_state=%u tid=%lu\n",
+            e.tick,epoch.load(),e.event,static_cast<unsigned long>(e.id),e.object,caller,e.key,static_cast<unsigned long>(e.type),e.aux,e.header,e.gen,e.launch,e.serial,e.state,static_cast<unsigned long>(e.tid));
+        ++l.lines;++l.emitted;++replayRows;
+    }
 }
 U uRecord(const char* event,U object,U caller,U key,D id,D type,U aux,U header,const CONTEXT* seed=nullptr,bool stack=false,GAction action=GAction::sample,U expected=0) {
     if(!active.load(std::memory_order_relaxed)) return 0;
     U ep=epoch.load(std::memory_order_relaxed);++uTotal;
-    if(!TryAcquireSRWLockExclusive(&lock)) {++uDropped;return 0;}
+    auto lane=eventLane(event);
+    if(!TryAcquireSRWLockExclusive(&lock)) {++uDropped;++laneDrops[lane];return 0;}
     U token=0;
     if(active.load() && ep==epoch.load()) {
+        auto& l=lanes[lane];++l.seen;
         auto stamp=generationStep(object,action,expected);token=stamp.gen;
+        U now=GetTickCount64();
+        rememberRecent(event,object,caller,key,id,type,aux,header,stamp,now);
         auto* r=uFind(event,object,caller,key,id,type,stamp.gen,stamp.launch);
-        if(!r) ++uFull;
+        if(!r) {++uFull;++l.lost;}
         else {
             bool first=!r->count;
             r->last=GetTickCount64();if(first) r->first=r->last;
             ++r->count;r->state=stamp.state;r->serial=++uSerial;r->tid=GetCurrentThreadId();r->aux=aux;r->header=header;
-            bool urgent=std::strstr(event,"INVALID")!=nullptr;
-            if(written<maxEvents && (urgent || (first && stack && uStackCount<128))) {
-                uEmit(*r);
-                if(stack && (uStackCount<128 || urgent) && uStackCount<256) {++uStackCount;stackLines(caller,seed);}
+            bool urgent=lane==criticalLane;
+            bool rejection=lane==formLane && std::strstr(event,"REJECT");
+            rollLane(lane,now);
+            if((urgent || (first && (rejection || stack))) && uEmit(*r)) {
+                if(stack && l.stacks<stackBudgets[lane]) {++l.stacks;++uStackCount;stackLines(caller,seed);}
+                if(rejection && first && l.lines<laneBudgets[lane]/2) replayRecent(object,now);
                 std::fflush(output);
             }
         }
@@ -109,11 +175,11 @@ void unifiedWeaponLocked(const Snapshot& snap,U caller) {
     for(unsigned i=0;i<2;++i) {
         U object=i?snap.node.address:snap.data;
         if(!ptr(object)) continue;
-        uTrack(object);++uTotal;
+        uTrack(object);++uTotal;++lanes[weaponLane].seen;
         auto stamp=generationStep(object,GAction::sample);
         const char* name=i?"WEAPON_NODE_GENERATION_SAMPLE":"WEAPON_DATA_GENERATION_SAMPLE";
         auto* r=uFind(name,object,caller,snap.actor,snap.id,snap.slot,stamp.gen,stamp.launch);
-        if(!r) {++uFull;continue;}
+        if(!r) {++uFull;++lanes[weaponLane].lost;continue;}
         r->last=GetTickCount64();if(!r->count) r->first=r->last;
         ++r->count;r->serial=++uSerial;r->state=stamp.state;r->tid=GetCurrentThreadId();
         r->aux=i?snap.node.refs:snap.node.address;r->header=i?snap.node.vt:get<U>(object,unknown);
@@ -121,13 +187,29 @@ void unifiedWeaponLocked(const Snapshot& snap,U caller) {
 }
 void unifiedFlush() {
     if(!output) return;
-    unsigned emitted=0;
-    for(auto& r:uRecords) if(r.event && r.count!=r.reported && emitted<1024 && written<maxEvents) {uEmit(r);++emitted;}
-    std::fprintf(output,"UNIFIED_COVERAGE tick=%llu epoch=%llu total=%llu dropped=%llu table_full=%llu keys=%llu watch_evictions=%llu stack_samples=%llu ledger_evictions=%llu record_evictions=%llu generation_seq=%llu launch_seq=%llu capped=%u\n",
-        GetTickCount64(),epoch.load(),uTotal.load(),uDropped.load(),uFull,uRecordsUsed,uWatchEvicted.load(),uStackCount,uLedgerEvicted,uRecordEvicted,uGeneration,uLaunch,unsigned(written>=maxEvents));
+    U now=GetTickCount64();
+    for(unsigned i=0;i<uLaneCount;++i) {
+        auto lane=static_cast<ULane>(i);auto& l=lanes[i];rollLane(lane,now);
+        unsigned scanned=0;
+        while(scanned<uLaneSlots && canEmit(lane,now)) {
+            auto& r=uRecords[i*uLaneSlots+(l.cursor++%uLaneSlots)];++scanned;
+            if(r.event && r.count!=r.reported) uEmit(r);
+        }
+        U pending=0;
+        for(unsigned j=0;j<uLaneSlots;++j) {
+            auto& r=uRecords[i*uLaneSlots+j];
+            if(r.event) pending+=r.count-r.reported;
+        }
+        std::fprintf(output,"UNIFIED_LANE tick=%llu epoch=%llu lane=%s seen=%llu contention=%llu table_full=%llu evicted=%llu unreported_evicted=%llu pending=%llu emitted=%llu window_lines=%u budget=%u\n",
+            now,epoch.load(),laneNames[i],l.seen,laneDrops[i].load(),l.lost,l.evicted,l.unreported,pending,l.emitted,l.lines,laneBudgets[i]);
+    }
+    std::fprintf(output,"UNIFIED_COVERAGE tick=%llu epoch=%llu total=%llu dropped=%llu table_full=%llu keys=%llu watch_evictions=%llu stack_samples=%llu ledger_evictions=%llu record_evictions=%llu generation_seq=%llu launch_seq=%llu weapon_capped=%u replay_rows=%llu\n",
+        now,epoch.load(),uTotal.load(),uDropped.load(),uFull,uRecordsUsed,uWatchEvicted.load(),uStackCount,uLedgerEvicted,uRecordEvicted,uGeneration,uLaunch,unsigned(written>=maxEvents),replayRows);
 }
 void unifiedReset() {
     uRecords.fill(URecord{});uLedger.fill(GRecord{});for(auto& a:uWatch) a.store(0,std::memory_order_relaxed);
+    lanes.fill(LaneStats{});for(auto& a:laneDrops) a.store(0,std::memory_order_relaxed);
+    recentNext=0;replayRows=0;
     uTotal=0;uDropped=0;uWatchEvicted=0;uLedgerEvicted=0;uRecordEvicted=0;uFull=0;uStackCount=0;uRecordsUsed=0;
 }
 U unifiedHeap(const char* event,U a,U caller,U size,U expected) {
@@ -179,33 +261,40 @@ void effectList(SafetyHookContext& c) {
     if(!active.load(std::memory_order_relaxed) || !c.rdi) return;
     D id=(uActorList==c.rbx && uActorEpoch==epoch.load())?uActorId:0;
     U actor=id?uActorPtr:0;
-    U vt=get<U>(c.rdi,unknown);uTrack(c.rdi);
+    U vt=get<U>(c.rdi,unknown);bool valid=imageAddress(vt);
+    bool detailed=effectDetailed(c.rdi)||!valid;
+    if(detailed) uTrack(c.rdi);
     auto x=engineContext(c,imageBase+0xB899E0);
-    uRecord("EFFECT_LIST_REMOVE_PATH",c.rdi,imageBase+0xB899EA,actor,id,0,c.rbx,vt,&x,!imageAddress(vt));
+    uRecord(valid?"EFFECT_LIST_REMOVE_PATH":"EFFECT_INVALID_LIST",detailed?c.rdi:0,imageBase+0xB899EA,detailed?actor:0,detailed?id:0,0,detailed?c.rbx:0,vt,&x,!valid);
 }
 void effectSample(const char* name,U object,U caller,U site,SafetyHookContext& c) {
     if(!active.load(std::memory_order_relaxed) || !object) return;
     U vt=get<U>(object,unknown);
+    bool valid=imageAddress(vt);
     U refs=get<D>(object+8,D(-1));
     U spell=get<U>(object+0x48,unknown),effectItem=get<U>(object+0x50,unknown);
-    D spellId=0;
+    D spellId=0,mgefId=0;
+    U mgef=0;
     if(ptr(spell) && imageAddress(get<U>(spell))) spellId=get<D>(spell+0x14);
-    uTrack(object);
-    auto x=engineContext(c,imageBase+site);
-    uRecord(imageAddress(vt)?name:"EFFECT_INVALID_VTABLE",object,caller,effectItem,spellId,0,refs,vt,&x,!imageAddress(vt),
-        site==0xB73B06?GAction::destruct:GAction::sample);
-    if(imageAddress(vt) && ptr(effectItem)) {
-        U mgef=get<U>(effectItem+0x10,unknown);
-        if(ptr(mgef) && get<U>(mgef)==imageBase+0x246C6C0) {
-            D mgefId=get<D>(mgef+0x14);
-            uRecord("EFFECT_MGEF",object,caller,mgef, mgefId,0,spellId,effectItem);
-        }
+    if(valid && ptr(effectItem)) {
+        mgef=get<U>(effectItem+0x10,unknown);
+        if(ptr(mgef) && get<U>(mgef)==imageBase+0x246C6C0) mgefId=get<D>(mgef+0x14);
     }
-    if(imageAddress(vt)) {
-        U target=get<U>(object+0x58,unknown);
-        D flags=get<D>(object+0x84,D(-1));
-        D unique=get<std::uint16_t>(object+0x8C,0xffff);
-        uRecord("EFFECT_METADATA",object,0,spell,spellId,unique,target,flags);
+    bool detailed=effectDetailed(object)||!valid;
+    if(detailed) uTrack(object);
+    auto x=engineContext(c,imageBase+site);
+    if(!valid) {
+        uRecord("EFFECT_INVALID_VTABLE",object,caller,site,spellId,0,refs,vt,&x,true,
+            site==0xB73B06?GAction::destruct:GAction::sample);
+        return;
+    }
+    if(detailed) {
+        uRecord(name,object,caller,effectItem,spellId,0,refs,vt,&x,false,
+            site==0xB73B06?GAction::destruct:GAction::sample);
+        if(mgefId) uRecord("EFFECT_MGEF",object,caller,mgef,mgefId,0,spellId,effectItem);
+        uRecord("EFFECT_METADATA",object,0,spell,spellId,get<std::uint16_t>(object+0x8C,0xffff),get<U>(object+0x58,unknown),get<D>(object+0x84,D(-1)));
+    } else {
+        uRecord("EFFECT_AGGREGATE",0,caller,site,mgefId,spellId,refs,vt);
     }
 }
 void effectEnter(SafetyHookContext& c) {
@@ -221,7 +310,7 @@ void combatString(SafetyHookContext& c) {
     if(!active.load(std::memory_order_relaxed)) return;
     U value=unknown;bool readable=read(c.rax,value);
     D hdr=D(-1);bool headerOk=readable && (!value || read(value+8,hdr));
-    if(headerOk && value) uTrack(value);
+    if(headerOk && value && effectDetailed(value)) uTrack(value);
     auto x=engineContext(c,imageBase+0xE690EA);
     uRecord(headerOk?"COMBAT_STRING_SOURCE":"COMBAT_STRING_INVALID",value,imageBase+0xE690F4,c.rbx,0,0,c.rax,hdr,&x,!headerOk);
 }
@@ -279,6 +368,7 @@ void projectileDtor(SafetyHookContext& c) {
 }
 void effectCtor(SafetyHookContext& c) {
     if(!active.load(std::memory_order_relaxed)) return;
+    if(!effectDetailed(c.rbx)) {uRecord("EFFECT_CTOR_AGGREGATE",0,0,0,0,0,0,imageBase+0x25471D0);return;}
     uTrack(c.rbx);
     auto x=engineContext(c,imageBase+0xB7391E);
     uRecord("EFFECT_CTOR_PATH",c.rbx,get<U>(c.rsp+0x48),0,0,0,0,imageBase+0x25471D0,&x,false,GAction::construct);
@@ -308,7 +398,7 @@ void uChain(const char* label,U a) {
     }
 }
 void installUnified() {
-    std::fputs("UNIFIED: observations only; generation_state=0 unknown,1 allocation,2 constructor,3 destructor,4 free entry,5 free return; launch serial may change without allocation; late free returns do not change new generation; bounded tables, drops and evictions reported; optional string release covers stock body only.\n",output);
+    std::fputs("UNIFIED: independent rolling lane budgets, replay of recent object records at first FormID rejection, routine effects grouped by MGEF/spell/site with address sampling; observations only; generation_state=0 unknown,1 allocation,2 constructor,3 destructor,4 free entry,5 free return; launch serial may change without allocation; late free returns do not change new generation; bounded tables, drops and evictions reported; optional string release covers stock body only.\n",output);
     uChain("form_release",imageBase+0x2E6BA0);
     uChain("string_release",imageBase+0x167D4A0);
     uChain("effect_destructor",imageBase+0xB73AF0);
@@ -368,5 +458,16 @@ bool testUnified() {
     auto current=generationStep(0x123450,GAction::sample);
     if(!initial.gen || initial.gen!=launch.gen || !launch.launch || freed.gen!=initial.gen ||
        reused.gen==freed.gen || late.gen!=freed.gen || current.gen!=reused.gen || current.state!=1) return false;
+    unifiedReset();
+    const char* routine="EFFECT_AGGREGATE";
+    for(unsigned i=0;i<uLaneSlots*4;++i) {
+        auto* r=uFind(routine,0,0,i,0,0);if(r) {r->count=1;r->last=i;}
+    }
+    auto* critical=uFind("EFFECT_INVALID_VTABLE",0x123450,0,0,0,0);
+    auto* form=uFind("FORMID_DUPLICATE_REJECT",0x123450,0,0,0xff001234,0);
+    auto* projectile=uFind("PROJECTILE_LAUNCH_PATH",0x123450,0,0,0,0);
+    if(!critical || !form || !projectile || critical==form || form==projectile) return false;
+    rollLane(effectLane,5000);lanes[effectLane].lines=laneBudgets[effectLane];
+    if(canEmit(effectLane,5000)||!canEmit(formLane,5000)||!canEmit(criticalLane,5000)||!canEmit(effectLane,10000)) return false;
     unifiedReset();return !uWatched(0x123450) && !uRecordsUsed;
 }

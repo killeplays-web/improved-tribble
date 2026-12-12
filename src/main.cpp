@@ -697,7 +697,7 @@ void loadTargets() {
 }
 
 extern "C" {
-__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,6,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
+__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,7,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
 __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     if(!f4se || f4se->isEditor || f4se->runtimeVersion!=runtime || !f4se->query || !f4se->handle) return false;
     imageBase=reinterpret_cast<U>(GetModuleHandleW(nullptr));
@@ -715,9 +715,11 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     traceFormRequests=config("TraceFormRequests",0)!=0;
     traceProjectiles=config("TraceProjectiles",1)!=0;
     traceGenerations=config("TraceGenerations",1)!=0;
+    effectSampleDivisor=std::clamp(config("EffectSampleDivisor",64),1u,1024u);
+    if(effectSampleDivisor&(effectSampleDivisor-1)) effectSampleDivisor=64;
     if(!imageBase || fopen_s(&output,"Data\\F4SE\\Plugins\\WeaponNodeTrace.log","a") || !output) return false;
     SYSTEMTIME t{};GetLocalTime(&t);
-    std::fprintf(output,"\nSESSION v6 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
+    std::fprintf(output,"\nSESSION v7 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
         unsigned(t.wYear),unsigned(t.wMonth),unsigned(t.wDay),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),
         static_cast<unsigned long>(runtime),imageBase,pollMs,static_cast<unsigned long>(weaponFilter));
     std::fprintf(output,"CLOCK_ANCHOR tick=%llu local_time=%02u:%02u:%02u.%03u\n",GetTickCount64(),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),unsigned(t.wMilliseconds));
