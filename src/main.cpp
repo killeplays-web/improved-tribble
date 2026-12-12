@@ -451,7 +451,11 @@ void submit(const Snapshot& s,const char* phase,U ret,U caller,U ep,bool create)
     if(!r) {++dropped;ReleaseSRWLockExclusive(&lock);return;}
     bool first=r->last.id==0;
     if(!first && !create && r->last.actor!=s.actor) {ReleaseSRWLockExclusive(&lock);return;}
-    if(s.status==Status::found && (first || !(r->last==s))) remember(s,ep);
+    if(s.status==Status::found && (first || !(r->last==s))) {
+        remember(s,ep);
+        if(first || r->last.data!=s.data || r->last.node.address!=s.node.address || r->last.node.vt!=s.node.vt)
+            unifiedWeaponLocked(s,caller);
+    }
     if(first || !(r->last==s) || (ret!=unknown && ret!=r->returned)) {
         const char* event=first?"DISCOVER":(!(r->last==s)?transition(r->last,s):"LOOKUP_RETURN_CHANGE");
         logEvent(event,phase,s,ret,caller,ep);

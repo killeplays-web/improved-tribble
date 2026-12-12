@@ -104,6 +104,21 @@ U uRecord(const char* event,U object,U caller,U key,D id,D type,U aux,U header,c
     }
     ReleaseSRWLockExclusive(&lock);return token;
 }
+void unifiedWeaponLocked(const Snapshot& snap,U caller) {
+    if(!traceGenerations || snap.status!=Status::found) return;
+    for(unsigned i=0;i<2;++i) {
+        U object=i?snap.node.address:snap.data;
+        if(!ptr(object)) continue;
+        uTrack(object);++uTotal;
+        auto stamp=generationStep(object,GAction::sample);
+        const char* name=i?"WEAPON_NODE_GENERATION_SAMPLE":"WEAPON_DATA_GENERATION_SAMPLE";
+        auto* r=uFind(name,object,caller,snap.actor,snap.id,snap.slot,stamp.gen,stamp.launch);
+        if(!r) {++uFull;continue;}
+        r->last=GetTickCount64();if(!r->count) r->first=r->last;
+        ++r->count;r->serial=++uSerial;r->state=stamp.state;r->tid=GetCurrentThreadId();
+        r->aux=i?snap.node.refs:snap.node.address;r->header=i?snap.node.vt:get<U>(object,unknown);
+    }
+}
 void unifiedFlush() {
     if(!output) return;
     unsigned emitted=0;
