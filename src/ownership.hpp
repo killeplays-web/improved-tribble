@@ -13,8 +13,12 @@ struct OwnerRelease {
     D id{};
 };
 struct OwnerMap {
-    U ep{},frame{},out{},expected{},caller{},table{};
+    U ep{},frame{},out{},expected{},caller{},table{},serial{};
     D id{};
+};
+struct OwnerQueue {
+    U ep{},manager{},slot{},object{},caller{},serial{};
+    D id{},index{};
 };
 struct OwnerReuse {
     U ep{},frame{},manager{},serial{};
@@ -23,7 +27,8 @@ struct OwnerReuse {
 thread_local OwnerRelease ownerRelease{};
 thread_local OwnerMap ownerMap{};
 thread_local OwnerReuse ownerReuse{};
-SafetyHookMid *ownerDeregHook{},*ownerSetHook{},*ownerMapInHook{},*ownerMapOutHook{},*ownerReleaseHook{},*ownerQueueHook{},*ownerAllocPopHook{},*ownerAllocSelectHook{},*ownerBindHook{};
+thread_local OwnerQueue ownerQueue{};
+SafetyHookMid *ownerDeregHook{},*ownerSetHook{},*ownerMapInHook{},*ownerMapOutHook{},*ownerReleaseHook{},*ownerQueueHook{},*ownerAllocPopHook{},*ownerAllocSelectHook{},*ownerBindHook{},*ownerQueueConfirmHook{};
 bool dynamicID(D id) {return (id&0xff000000u)==0xff000000u;}
 U ownershipEmit(const char* event,U site,D id,D next,U object,U other,U caller,U manager,D flags,U link=0,bool header=false) {
     if(!traceOwnership || !active.load(std::memory_order_relaxed)) return 0;
@@ -81,7 +86,8 @@ void ownershipMapIn(SafetyHookContext& c) {
         U candidate=c.rdx-0x14;
         if(ptr(candidate) && get<D>(candidate+0x14)==id) expected=candidate;
     }
-    ownerMap={epoch.load(),c.rsp,c.r8,expected,caller,c.rcx,id};
+    U serial=ownershipEmit("MAP_REMOVE_REQUEST",imageBase+0x315A70,id,0,expected,0,caller,c.rcx,0);
+    ownerMap={epoch.load(),c.rsp,c.r8,expected,caller,c.rcx,serial,id};
 }
 void ownershipMapOut(SafetyHookContext& c) {
     auto m=ownerMap;ownerMap={};
@@ -90,11 +96,11 @@ void ownershipMapOut(SafetyHookContext& c) {
     bool success=(c.rsi&0xff)!=0;
     U removed=0;bool readable=!success || read(m.out,removed);
     const char* event=!readable?"MAP_REMOVE_UNREADABLE":!success?"MAP_REMOVE_MISS":m.expected && removed && removed!=m.expected?"MAP_REMOVE_OTHER_OWNER":"MAP_REMOVE_OK";
-    ownershipEmit(event,imageBase+0x315B58,m.id,0,m.expected,removed,m.caller,m.table,success?1u:0u);
+    ownershipEmit(event,imageBase+0x315B58,m.id,0,m.expected,removed,m.caller,m.table,success?1u:0u,m.serial);
 }
 U ownershipReleaseSite{};
 void ownershipReleaseRequest(SafetyHookContext& c) {
-    ownerRelease={};
+    ownerRelease={};ownerQueue={};
     if(!active.load(std::memory_order_relaxed)) return;
     D id=static_cast<D>(c.rdx);
     if(!dynamicID(id)) return;
@@ -118,15 +124,35 @@ void ownershipReject(SafetyHookContext& c) {
     ownerRelease={};
 }
 void ownershipQueue(SafetyHookContext& c) {
+    ownerQueue={};
     if(!active.load(std::memory_order_relaxed) || get<U>(c.rsp+0x38)!=imageBase+0x2E6BFE) return;
-    D id=static_cast<D>(c.rcx);
+    D id=get<D>(c.rdi);
     if(!dynamicID(id)) return;
     U manager=c.rbx-0xff8;
     if(!ptr(manager) || manager!=get<U>(imageBase+0x30E7100)) return;
     bool matched=ownerRelease.ep==epoch.load() && ownerRelease.id==id && ownerRelease.manager==manager;
-    ownershipEmit("REUSE_QUEUE_WRITE_PATH",imageBase+0x29F899,id,0,matched?ownerRelease.object:0,c.r8,matched?ownerRelease.caller:0,manager,static_cast<D>(c.rax),matched?ownerRelease.serial:0);
+    U slot=c.rcx+static_cast<U>(static_cast<D>(c.rdx))*4;
+    U object=matched?ownerRelease.object:0,caller=matched?ownerRelease.caller:0;
+    U serial=ownershipEmit("REUSE_QUEUE_WRITE_PATH",imageBase+0x29F893,id,0,object,slot,caller,manager,static_cast<D>(c.rax),matched?ownerRelease.serial:0);
+    ownerQueue={epoch.load(),manager,slot,object,caller,serial,id,static_cast<D>(c.rax)};
     if(!matched) ownerUnpaired.fetch_add(1,std::memory_order_relaxed);
     ownerRelease={};
+}
+void ownershipQueueConfirm(SafetyHookContext& c) {
+    auto q=ownerQueue;ownerQueue={};
+    if(!active.load(std::memory_order_relaxed)) return;
+    D id=get<D>(c.rsp+0x38);
+    if(!dynamicID(id)) return;
+    bool matched=q.ep==epoch.load() && q.manager==c.rbx && q.id==id;
+    if(!matched) {
+        ownershipEmit("REUSE_APPEND_UNPAIRED",imageBase+0x2E6BFE,id,0,0,0,get<U>(c.rsp+0x28),c.rbx,0);
+        ownerUnpaired.fetch_add(1,std::memory_order_relaxed);
+        return;
+    }
+    U array=get<U>(c.rbx+0xff8);
+    D count=get<D>(c.rbx+0x1008),value=0;
+    bool confirmed=ptr(array,4) && q.index<count && q.slot==array+U(q.index)*4 && read(q.slot,value) && value==id;
+    ownershipEmit(confirmed?"REUSE_QUEUE_CONFIRMED":"REUSE_QUEUE_NOT_CONFIRMED",imageBase+0x2E6BFE,id,0,q.object,q.slot,q.caller,c.rbx,count,q.serial);
 }
 void ownershipAllocPop(SafetyHookContext& c) {
     ownerReuse={};
@@ -169,7 +195,8 @@ void installOwnership() {
     else if(release==imageBase+0x2E6BA0)
         uInstall("owner_release_request_stock",release,{0x85,0xD2,0x0F,0x84,0x86,0,0,0,0x89,0x54,0x24,0x10},8,ownerReleaseHook,&ownershipReleaseRequest);
     else {printSite("owner_release_unknown_chain",release);std::fputs("UNIFIED_HOOK_SKIP owner_release_request reason=unknown-chain\n",output);}
-    uInstall("owner_reuse_write",imageBase+0x29F899,{0x41,0x89,0x08,0x48,0x8B,0x5C,0x24,0x40,0x48,0x83,0xC4,0x30},8,ownerQueueHook,&ownershipQueue);
+    uInstall("owner_reuse_write",imageBase+0x29F893,{0x4C,0x8D,0x04,0x91,0x8B,0x0F,0x41,0x89,0x08,0x48,0x8B,0x5C,0x24,0x40},6,ownerQueueHook,&ownershipQueue);
+    uInstall("owner_reuse_confirm",imageBase+0x2E6BFE,{0x8B,0x05,0xF8,0x45,0xE0,0x02,0x8D,0x48,0xFF,0x85,0xC9},6,ownerQueueConfirmHook,&ownershipQueueConfirm);
     uChain("owner_id_allocate",imageBase+0x2E6C40);
     uInstall("owner_reuse_pop",imageBase+0x2E6CD0,{0xFF,0x8F,0x08,0x10,0,0,0x8B,0x87,0x08,0x10,0,0,0x85,0xF6},6,ownerAllocPopHook,&ownershipAllocPop);
     uInstall("owner_id_selected",imageBase+0x2E6D71,{0x8B,0x05,0x85,0x44,0xE0,0x02,0x48,0x8B,0x7C,0x24,0x38},6,ownerAllocSelectHook,&ownershipAllocSelect);
