@@ -328,17 +328,21 @@ void sizedFreeHook(void* p) {
         lifecycle("ENGINE_DELETE_REQUEST",a,reinterpret_cast<U>(_ReturnAddress()),imageBase+0x1E03A0);
     oldSizedFree(p);
 }
+void unifiedHeap(const char*,U,U,U);
 void freeHook(void* self,void* p,bool aligned) {
     U a=reinterpret_cast<U>(p),caller=reinterpret_cast<U>(_ReturnAddress());
     bool watch=active.load(std::memory_order_relaxed)&&mightWatch(a);
     if(watch) lifecycle("DEALLOCATE_ENTER",a,caller,heapFreeTarget,aligned);
+    unifiedHeap("U_FREE_ENTER",a,caller,unknown);
     oldHeapFree(self,p,aligned);
+    unifiedHeap("U_FREE_RETURN",a,caller,unknown);
     if(watch) lifecycle("DEALLOCATE_RETURN",a,caller,heapFreeTarget,aligned);
 }
 void* allocHook(void* self,size_t size,D alignment,bool required) {
     U caller=reinterpret_cast<U>(_ReturnAddress());
     void* p=oldHeapAlloc(self,size,alignment,required);
     U a=reinterpret_cast<U>(p);
+    unifiedHeap("U_ALLOC_ADDRESS_MATCH",a,caller,size);
     if(active.load(std::memory_order_relaxed)&&mightWatch(a))
         lifecycle("ALLOCATION_REUSE",a,caller,heapAllocTarget,size,alignment);
     return p;
@@ -391,6 +395,7 @@ void cacheWritePath(SafetyHookContext& c,U site,U offset,bool lookup) {
 void midAssign(SafetyHookContext& c) { cacheWritePath(c,0xC82C13,0x40,true); }
 void midClear(SafetyHookContext& c) { cacheWritePath(c,0xC60FE7,0x48,false); }
 SafetyHookMid* assignHook{},*clearHook{};
+#include "unified.hpp"
 
 const char* statusName(Status s) {
     switch(s) {case Status::found:return "found";case Status::absent:return "absent";default:return "unavailable";}
@@ -522,6 +527,7 @@ DWORD WINAPI worker(void*) {
         }
         U now=GetTickCount64();
         if(now-lastReport>=5000 && TryAcquireSRWLockExclusive(&lock)) {
+            unifiedFlush();
             std::fprintf(output,"HEARTBEAT tick=%llu epoch=%llu target_calls=%llu dropped=%llu lifecycle_drops=%llu lifecycle_events=%llu history_evictions=%llu events=%llu capped=%u\n",
                 now,epoch.load(),calls.load(),dropped.load(),lifeDrops.load(),lifeEvents,historyEvictions,written,unsigned(written>=maxEvents));
             std::fflush(output);lastReport=now;ReleaseSRWLockExclusive(&lock);
@@ -636,6 +642,7 @@ void install() {
         std::fprintf(output,"DISABLED MH_EnableHook=%d\n",int(s));std::fflush(output);return;
     }
     installLifecycle();
+    installUnified();
     installed.store(true);
     std::fprintf(output,"INSTALLED GetFireNode entry=%llX read=%llX mode=lifecycle hardware_breakpoints=0\n",entry-imageBase,lookupRead);
     std::fflush(output);
@@ -646,6 +653,7 @@ void install() {
 void reset(bool enabled,D reason) {
     active.store(false);
     AcquireSRWLockExclusive(&lock);
+    unifiedFlush();unifiedReset();
     records={};history={};rebuildWatchFilter();++epoch;
     std::fprintf(output,"SESSION_STATE epoch=%llu message=%lu active=%u\n",epoch.load(),static_cast<unsigned long>(reason),unsigned(enabled&&installed.load()));
     std::fflush(output);
@@ -685,7 +693,7 @@ void loadTargets() {
 }
 
 extern "C" {
-__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,4,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
+__declspec(dllexport) extern const VersionData F4SEPlugin_Version={1,5,"WeaponNodeTrace","",0,0,{runtime},0,0,0,{}};
 __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     if(!f4se || f4se->isEditor || f4se->runtimeVersion!=runtime || !f4se->query || !f4se->handle) return false;
     imageBase=reinterpret_cast<U>(GetModuleHandleW(nullptr));
@@ -696,11 +704,16 @@ __declspec(dllexport) bool F4SEPlugin_Load(const Interface* f4se) {
     pollEnabled=config("EnablePolling",1)!=0;
     traceAllocator=config("TraceAllocator",1)!=0;
     traceWrites=config("TraceCacheWrites",1)!=0;
+    traceFormIDs=config("TraceFormIDs",1)!=0;
+    traceEffects=config("TraceEffects",1)!=0;
+    traceCombatStrings=config("TraceCombatStrings",1)!=0;
+    traceStringRelease=config("TraceStringRelease",0)!=0;
     if(!imageBase || fopen_s(&output,"Data\\F4SE\\Plugins\\WeaponNodeTrace.log","a") || !output) return false;
     SYSTEMTIME t{};GetLocalTime(&t);
-    std::fprintf(output,"\nSESSION v4 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
+    std::fprintf(output,"\nSESSION v5 %04u-%02u-%02u %02u:%02u:%02u runtime=%08lX base=%016llX poll=%u weaponFilter=%08lX\n",
         unsigned(t.wYear),unsigned(t.wMonth),unsigned(t.wDay),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),
         static_cast<unsigned long>(runtime),imageBase,pollMs,static_cast<unsigned long>(weaponFilter));
+    std::fprintf(output,"CLOCK_ANCHOR tick=%llu local_time=%02u:%02u:%02u.%03u\n",GetTickCount64(),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond),unsigned(t.wMilliseconds));
     std::fputs("LIFECYCLE: samples are not writer attribution; CACHE_*_PATH captures impending native stores, DELETE/DEALLOCATE events capture operation callers; historical addresses may be reused. No debug registers or exception handler.\nTARGETS",output);
     for(unsigned i=0;i<actorCount;++i) std::fprintf(output," %08lX",static_cast<unsigned long>(actorIDs[i]));
     std::fputc('\n',output);std::fflush(output);
@@ -761,6 +774,7 @@ int main() {
     unsigned after=0;for(auto& w:history) if(w.address) ++after;
     if(entries!=2||after!=2 || mightWatch(a.data+0x1000)) return 10;
     if(!testMidHook()) return 11;
+    if(!testUnified()) return 12;
     return 0;
 }
 #endif
